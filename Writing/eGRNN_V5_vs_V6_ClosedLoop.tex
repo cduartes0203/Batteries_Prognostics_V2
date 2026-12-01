@@ -1,0 +1,330 @@
+\documentclass[11pt,a4paper]{article}
+\usepackage[utf8]{inputenc}
+\usepackage[T1]{fontenc}
+\usepackage{lmodern}
+\usepackage[margin=2.3cm]{geometry}
+\usepackage{amsmath,amssymb,bm}
+\usepackage{booktabs}
+\usepackage{array}
+\usepackage{algorithm}
+\usepackage{algpseudocode}
+\usepackage{xcolor}
+\usepackage{hyperref}
+\hypersetup{colorlinks=true,linkcolor=blue!50!black,urlcolor=blue!50!black}
+
+\newcommand{\R}{\mathbb{R}}
+\newcommand{\vect}[1]{\bm{#1}}
+\newcommand{\mat}[1]{\mathbf{#1}}
+\newcommand{\hi}{h}                       % health index sample
+\newcommand{\EoL}{\mathrm{EoL}}
+\newcommand{\diag}{\operatorname{diag}}
+\newcommand{\shift}{\operatorname{shift}}
+\newcommand{\code}[1]{\texttt{#1}}
+
+\title{The eGRNN step by step:\\[2pt]
+\large V5 (open-loop RFLO training) versus V6 (RFLO + closed-loop replay)}
+\author{Code: \code{AutoCloud\_V5} + \code{eRNN\_R4} \quad vs.\quad \code{AutoCloud\_V6} + \code{eRNN\_R5}}
+\date{30 November 2026}
+
+\begin{document}
+\maketitle
+
+\begin{abstract}
+This note describes, with the notation of the code, one time step of the evolving granular recurrent neural
+network (eGRNN) as implemented in \code{AutoCloud\_V5} / \code{eRNN\_R4} (``V5'') and in
+\code{AutoCloud\_V6} / \code{eRNN\_R5} (``V6''). V6 is V5 plus a single change: after the usual (open-loop)
+RFLO update of each active granule, the granule's RNN replays the last $H$ steps in \emph{free run}, feeding back
+its own one-step predictions, and is corrected on the resulting errors. With $H=0$ both versions are identical
+(verified bit by bit). Section~\ref{sec:example} works one complete iteration of both versions on a minimal network;
+all numbers were produced by the actual code and checked against the equations written here.
+\end{abstract}
+
+\tableofcontents
+
+%======================================================================================================================
+\section{Data and notation}
+%======================================================================================================================
+At every time index $k$ the model receives three windows built by \code{PrepareData}:
+\begin{align}
+  \vect{x}_k &= \bigl[\vect{d}_{k-w+1},\dots,\vect{d}_{k}\bigr]\in\R^{5w},\\
+  \vect{y}_k &= \bigl[\hi_{k-n_I+1},\dots,\hi_{k}\bigr]^{\top}\in\R^{n_I},\\
+  \vect{z}_k &= \bigl[\hi_{k-m_O+1},\dots,\hi_{k},\;\hi_{k+1},\dots,\hi_{k+n_O}\bigr]^{\top}\in\R^{m_O+n_O}.
+\end{align}
+$\vect{x}_k$ is the window of the DSI features (BPFO, BPFI, BSF, FTF, CAGE), used only by the granulation;
+$\vect{y}_k$ holds the past HI values and is the input of the RNNs; $\vect{z}_k$ is the target window of the RNNs.
+The one-step-ahead value $\hi_{k+1}$ is the coordinate $n=m_O$ of $\vect{z}_k$ (index from $0$), and the RNN output
+has the same size $n_{\text{out}}=m_O+n_O$. The end of life is $\hi\le\EoL=0.3$; the true RUL comes from
+\code{RefEoL}. Learning rates are given by exponents: $\eta=10^{-N}$ for $N\ge1$ (values below 1 are used directly);
+$\eta_{\text{out}},\eta_{\text{rec}},\eta_{\text{in}}$ correspond to $N_1,N_2,N_3$.
+
+%======================================================================================================================
+\section{One time step of the eGRNN (common to V5 and V6)}
+%======================================================================================================================
+\begin{algorithm}[h]
+\caption{Time step $k$ (\code{SimGranularRUL}); the only difference between V5 and V6 is line~\ref{line:cl}.}
+\begin{algorithmic}[1]
+\State \textbf{Granulation} (\code{run}): update the data clouds with $\vect{x}_k$; obtain the activations $\alpha_i$.
+\State \textbf{Prediction} (\code{RUL\_Prediction}): from $\vect{y}_k$, predict $\hat{\hi}_{k+1}$ and roll out until
+       $\hat{\hi}\le\EoL$ $\Rightarrow$ $\widehat{\mathrm{RUL}}_k$ (and its interval).
+\State \textbf{Multi-step check} (\code{WAPE\_HI2}): prediction of the whole window $\vect{z}_k$ (metric only).
+\State \textbf{Adaptation} (\code{Adapt}): for every granule with $\alpha_i>0$, RFLO update with $(\vect{y}_k,\vect{z}_k)$.
+\State \hspace{1.2em}\textcolor{blue!60!black}{V6 only, if $H>0$: closed-loop replay of the last $H$ steps of that granule.}\label{line:cl}
+\State \textbf{Error model} (\code{UpdateRLS}): update the RLS model of $|\hi_{k+1}-\hat{\hi}_{k+1}|$ and $\rho$.
+\end{algorithmic}
+\end{algorithm}
+
+\subsection{Granulation (TEDA / AutoCloud)}
+For every granule $i$ with $n_i$ samples, mean $\vect{\mu}_i$ and mean squared norm $\overline{\lVert\vect{x}\rVert^2}_i$,
+the candidate statistics with the new sample are
+\begin{align}
+  n &= n_i+1,\qquad
+  \vect{\mu} = \tfrac{n-1}{n}\vect{\mu}_i+\tfrac1n\vect{x}_k,\qquad
+  \overline{\lVert\vect{x}\rVert^2} = \tfrac{n-1}{n}\overline{\lVert\vect{x}\rVert^2}_i+\tfrac1n\lVert\vect{x}_k\rVert^2,\\
+  \sigma^2 &= \overline{\lVert\vect{x}\rVert^2}-\lVert\vect{\mu}\rVert^2,\qquad
+  \xi_i = \frac1n+\frac{\lVert\vect{\mu}-\vect{x}_k\rVert^2}{n\,\sigma^2}\quad\text{(eccentricity)}.
+\end{align}
+The sample belongs to granule $i$ if the normalised eccentricity satisfies the Chebyshev-like condition
+\begin{equation}
+  \frac{\xi_i}{2}\le\frac{m^2+1}{2n},
+\end{equation}
+and then its activation (typicality) is $\alpha_i=(1-\xi_i)/(k-2)$; otherwise $\alpha_i=0$. If no granule accepts
+$\vect{x}_k$, a new granule is created with $\alpha=1$, and its RNN \emph{copies the parameters of the granule
+\code{c[-2]}} (the most recently created or merged one). Two granules that co-activate often enough are merged; the
+merged RNN receives the \emph{element-wise average} of the two parameter sets. The mixture weights are
+\begin{equation}
+  \omega_i=\frac{\alpha_i}{\sum_j\alpha_j}\qquad(\text{with } \code{wtaG}/\code{wtaP}: \omega=1 \text{ for the largest } \alpha_i).
+\end{equation}
+Granulation uses only the DSI; it is \emph{identical} in V5 and V6.
+
+\subsection{The RNN of a granule (deep leaky RNN)}
+Each granule owns an RNN with $L$ layers of $n_R^{(l)}$ units, leak (time constant) $\tau$ and activation $\varphi$.
+With $\vect{a}^{(0)}_t=[\vect{y};1]$ (input plus bias) and $\vect{a}^{(l)}_t=[\vect{s}^{(l)}_t;1]$:
+\begin{align}
+  \vect{u}^{(l)}_t &= \mat{W}_R^{(l)}\vect{s}^{(l)}_{t-1}+\mat{W}_I^{(l)}\vect{a}^{(l-1)}_t,\\
+  \vect{s}^{(l)}_t &= \Bigl(1-\tfrac1\tau\Bigr)\vect{s}^{(l)}_{t-1}+\tfrac1\tau\,\varphi\bigl(\vect{u}^{(l)}_t\bigr),\\
+  \hat{\vect{z}}_t &= \mat{W}_O\,\vect{s}^{(L)}_t\in\R^{m_O+n_O}.
+\end{align}
+The prediction of the eGRNN is the typicality-weighted mixture of the granules' coordinate $n$:
+$\hat{\hi}_{k+1}=\sum_i\omega_i\,\hat{z}^{\,i}_{t}[n]$.
+
+\subsection{RUL by recursive (free-run) prediction}
+The prediction state is a copy of the current recurrent state (\code{Restore}); the RNN is then run in closed loop on
+its own predictions:
+\begin{align}
+  \vect{y}^{(0)} &= \vect{y}_k,\qquad
+  \hat{\hi}^{(j+1)} = \sum_i\omega_i\,\hat{z}^{\,i}\bigl(\vect{y}^{(j)}\bigr)[n],\qquad
+  \vect{y}^{(j+1)} = \shift\bigl(\vect{y}^{(j)},\hat{\hi}^{(j+1)}\bigr),\\
+  \widehat{\mathrm{RUL}}_k &= \min\bigl\{\,j\ge1:\ \hat{\hi}^{(j)}\le\EoL\,\bigr\}\quad(\text{capped at } L_{\max}),
+\end{align}
+where $\shift(\vect{v},a)=[v_2,\dots,v_{n_I},a]$. The interval version propagates lower/upper windows with interval
+arithmetic and the protocol-3 widening $\pm\rho\,e(\hat{\hi})$, $e(\cdot)$ being the RLS error model. \emph{The RUL
+is therefore a long free run (60--100 steps on Bearing1\_1) of the same network that is trained on one step.}
+
+%======================================================================================================================
+\section{V5: open-loop RFLO training (\code{eRNN\_R4.fit})}
+%======================================================================================================================
+At step $k$, every active granule makes one forward step with the \emph{observed} input $\vect{y}_k$
+(teacher forcing) and is corrected towards the whole target window $\vect{z}_k$:
+\begin{align}
+  \vect{e}_t &= \vect{z}_k-\hat{\vect{z}}_t,\\
+  \mat{P}^{(l)}_t &= \Bigl(1-\tfrac1\tau\Bigr)\mat{P}^{(l)}_{t-1}+\tfrac1\tau\,\varphi'\bigl(\vect{u}^{(l)}_t\bigr)\,\vect{s}^{(l)\top}_{t-1}
+      &&\text{(eligibility trace of } \mat{W}_R^{(l)}),\\
+  \mat{Q}^{(l)}_t &= \Bigl(1-\tfrac1\tau\Bigr)\mat{Q}^{(l)}_{t-1}+\tfrac1\tau\,\varphi'\bigl(\vect{u}^{(l)}_t\bigr)\,\vect{a}^{(l-1)\top}_t
+      &&\text{(eligibility trace of } \mat{W}_I^{(l)}),\\
+  \vect{\lambda}^{(L)}_t &= \mat{W}_O^{\top}\vect{e}_t,\qquad
+  \vect{\lambda}^{(l)}_t = \tfrac1\tau\,\overline{\mat{W}}_I^{(l+1)\top}\Bigl(\varphi'\bigl(\vect{u}^{(l+1)}_t\bigr)\odot\vect{\lambda}^{(l+1)}_t\Bigr),
+\end{align}
+where $\vect{\lambda}^{(l)}$ are the learning signals (symmetric feedback), $\overline{\mat{W}}_I$ is $\mat{W}_I$ without the bias column (with \code{feedback='random'}:
+$\vect{\lambda}^{(l)}=\mat{B}^{(l)}\vect{e}$). The updates are
+\begin{equation}
+  \mat{W}_R^{(l)}\mathrel{+}=\eta_{\text{rec}}\diag\bigl(\vect{\lambda}^{(l)}_t\bigr)\mat{P}^{(l)}_t,\qquad
+  \mat{W}_I^{(l)}\mathrel{+}=\eta_{\text{in}}\diag\bigl(\vect{\lambda}^{(l)}_t\bigr)\mat{Q}^{(l)}_t,\qquad
+  \mat{W}_O\mathrel{+}=\eta_{\text{out}}\,\vect{e}_t\,\vect{s}^{(L)\top}_t .
+  \label{eq:rflo}
+\end{equation}
+The real recurrent state advances: $\vect{s}_{t-1}\leftarrow\vect{s}_t$. This is RFLO (Murray, 2019): the traces are
+local, the gradient is truncated in time.
+
+\paragraph{What V5 never sees.} The inputs during training are always measured HI values. During the RUL rollout,
+after a few steps the input window consists only of the network's own predictions. No term of
+\eqref{eq:rflo} penalises the drift of that free run, so a small one-step error (good WAPE$_{\text{HI}}$) can coexist
+with a large RUL error. The diagnosis on Bearing1\_1 twice in a row (same data) showed exactly this: WAPE$_{\text{HI}}$
+stays $\approx0.015$--$0.021$ while WAPE$_{\text{RUL}}$ goes from $0.095$ to $0.362$.
+
+%======================================================================================================================
+\section{V6: RFLO + closed-loop replay (\code{eRNN\_R5.ClosedLoopFit})}
+%======================================================================================================================
+V6 keeps everything of V5 and adds, for every active granule, a replay right after \eqref{eq:rflo}.
+
+\subsection{Replay buffer}
+At each \code{fit} at time $t$ the RNN stores
+\begin{equation}
+  \mathcal{B}\leftarrow\mathcal{B}\cup\bigl\{\,(t,\ \vect{y}_t,\ \vect{s}_{t-1},\ \hi_{t+1})\,\bigr\},\qquad|\mathcal{B}|\le H,
+\end{equation}
+that is, the time, the observed input window, the recurrent state \emph{before} the step and the one-step target
+$\hi_{t+1}=\vect{z}_t[n]$. The buffer is emptied at every \code{restart} (new bearing). The replay uses the last
+\emph{contiguous} stretch $t_0,t_0+1,\dots,t_0+M-1=k$ of the buffer ($2\le M\le H$; a granule inactive for some steps
+has gaps).
+
+\subsection{Free-run replay}
+Starting from the stored observed window and stored state, with local traces reset to zero,
+\begin{align}
+  \tilde{\vect{y}}_0 &= \vect{y}_{t_0},\qquad \tilde{\vect{s}}_{-1}=\vect{s}_{t_0-1},\qquad \tilde{\mat{P}}=\tilde{\mat{Q}}=\mat{0},\\
+  \text{for } j&=0,\dots,M-1:\nonumber\\
+  &\quad\tilde{\vect{s}}_j,\ \tilde{\vect{z}}_j \;=\; \text{forward}\bigl(\tilde{\vect{y}}_j,\tilde{\vect{s}}_{j-1}\bigr)
+      \quad\text{(same equations as Section~2.2)},\\
+  &\quad\tilde{\vect{e}}_j = \bigl(\hi_{t_0+j+1}-\tilde{z}_j[n]\bigr)\,\vect{1}_n
+      \quad\text{(error only on the fed-back coordinate)},\\
+  &\quad\tilde{\mat{P}},\tilde{\mat{Q}},\tilde{\vect{\lambda}}_j \text{ as in V5};\quad
+      \Delta\mat{W}_R\mathrel{+}=\diag(\tilde{\vect{\lambda}}_j)\tilde{\mat{P}},\;
+      \Delta\mat{W}_I\mathrel{+}=\diag(\tilde{\vect{\lambda}}_j)\tilde{\mat{Q}},\;
+      \Delta\mat{W}_O\mathrel{+}=\tilde{\vect{e}}_j\tilde{\vect{s}}^{\top}_j,\\
+  &\quad\tilde{\vect{y}}_{j+1} = \shift\bigl(\tilde{\vect{y}}_j,\ \tilde{z}_j[n]\bigr)
+      \quad\text{(own prediction fed back, as in the RUL rollout)}.
+\end{align}
+The accumulated corrections are applied once, averaged and scaled by $c_\eta$ (\code{cl\_eta}):
+\begin{equation}
+  \mat{W}_R\mathrel{+}=c_\eta\,\eta_{\text{rec}}\tfrac1M\Delta\mat{W}_R,\qquad
+  \mat{W}_I\mathrel{+}=c_\eta\,\eta_{\text{in}}\tfrac1M\Delta\mat{W}_I,\qquad
+  \mat{W}_O\mathrel{+}=c_\eta\,\eta_{\text{out}}\tfrac1M\Delta\mat{W}_O .
+  \label{eq:cl}
+\end{equation}
+The real recurrent state, the V5 traces and the buffer are not modified by the replay.
+
+\subsection{Properties}
+\begin{itemize}
+  \item \textbf{Causality.} All targets used are $\hi_{t+1}$ with $t\le k$, i.e.\ at most $\hi_{k+1}$, which is known
+        when \code{Adapt} runs at step $k$.
+  \item \textbf{Approximation.} The fed-back value $\tilde{z}_j[n]$ is treated as a constant input (no gradient
+        through the feedback path), consistent with RFLO's truncation.
+  \item \textbf{Horizon.} The replay trains free runs of at most $H$ steps (\code{cl\_H}, typically 5--20), whereas the
+        RUL rollout is 60--100 steps long.
+  \item \textbf{Cost.} About $H$ extra forward steps per active granule and time step.
+  \item \textbf{Equivalence.} $H=0$ $\Rightarrow$ no buffer and no replay: V6 $\equiv$ V5. With $c_\eta=0$ the replay
+        runs but changes nothing (both verified exactly).
+\end{itemize}
+
+\subsection{V5 and V6 side by side}
+\begin{center}
+\renewcommand{\arraystretch}{1.25}
+\begin{tabular}{>{\raggedright}p{3.6cm}>{\raggedright}p{5.4cm}>{\raggedright\arraybackslash}p{5.4cm}}
+\toprule
+ & \textbf{V5} (\code{AutoCloud\_V5}, \code{eRNN\_R4}) & \textbf{V6} (\code{AutoCloud\_V6}, \code{eRNN\_R5}) \\
+\midrule
+Granulation, merging, weights $\omega_i$ & TEDA on $\vect{x}_k$ & identical \\
+Prediction and RUL rollout & free run from $\vect{y}_k$ & identical (but with different weights) \\
+Training input & observed $\vect{y}_k$ only & observed $\vect{y}_k$ \emph{and} own predictions (replay) \\
+Training error & whole window $\vect{z}_k-\hat{\vect{z}}$ & V5 error $+$ free-run one-step errors on $M\le H$ steps \\
+Updates per step & 1 (eq.~\ref{eq:rflo}) & 1 (eq.~\ref{eq:rflo}) $+$ 1 averaged (eq.~\ref{eq:cl}) \\
+Extra hyperparameters & -- & $H$ (\code{cl\_H}), $c_\eta$ (\code{cl\_eta}), \code{cl\_every} \\
+Optimisation script & \code{TedaOpt\_R7} & \code{TedaOpt\_R8} (\code{-{}-clHS}, \code{-{}-clEtaS}) \\
+\bottomrule
+\end{tabular}
+\end{center}
+
+%======================================================================================================================
+\section{One iteration, V5 versus V6 (computed with the code)}\label{sec:example}
+%======================================================================================================================
+\subsection{Setting}
+A single granule ($\omega=1$), one layer of $2$ units, $\varphi=\tanh$, $\tau=2$, $n_I=2$, $m_O=n_O=1$ (so
+$\vect{z}_k=[\hi_k,\hi_{k+1}]$ and $n=1$), $\eta_{\text{out}}=10^{-1}$, $\eta_{\text{rec}}=\eta_{\text{in}}=10^{-2}$,
+$H=2$, $c_\eta=1$, initial state $\vect{s}=[0.1,\,0.1]^\top$ and
+\begin{gather*}
+  \mat{W}_I=\begin{bmatrix}0.50&-0.30&\phantom{-}0.10\\0.20&\phantom{-}0.40&-0.10\end{bmatrix}\ (\text{last column: bias}),\\
+  \mat{W}_R=\begin{bmatrix}0.10&0\\0&0.10\end{bmatrix},\qquad
+  \mat{W}_O=\begin{bmatrix}0.60&0.40\\0.50&0.50\end{bmatrix}.
+\end{gather*}
+HI samples: $\hi_0,\dots,\hi_5 = 0.80,\ 0.79,\ 0.77,\ 0.74,\ 0.70,\ 0.65$. Both versions process step $k=1$
+($\vect{y}_1=[0.80,0.79]$, $\vect{z}_1=[0.79,0.77]$) identically; we follow step $k=2$ and the prediction at $k=3$.
+The network is deliberately untrained (two steps only): the point is the mechanism, not the accuracy.
+
+\subsection{Step \texorpdfstring{$k=2$}{k=2}: open-loop RFLO update (V5 and V6)}
+Input $\vect{y}_2=[0.79,\,0.77]$, target $\vect{z}_2=[0.77,\,0.74]$, previous state $\vect{s}_1=[0.1832,\,0.2340]$:
+\begin{align*}
+  \vect{u} &= \mat{W}_R\vect{s}_1+\mat{W}_I[\vect{y}_2;1]=[0.2890,\ 0.3945],\qquad
+  \vect{s}_2 = \tfrac12\vect{s}_1+\tfrac12\tanh(\vect{u})=[0.2322,\ 0.3046],\\
+  \hat{\vect{z}} &= \mat{W}_O\vect{s}_2=[0.2678,\ 0.2748],\qquad
+  \vect{e} = \vect{z}_2-\hat{\vect{z}}=[0.5022,\ 0.4652],\\
+  \vect{\lambda} &= \mat{W}_O^{\top}\vect{e}=[0.5441,\ 0.4465],\\
+  \mat{P} &= \begin{bmatrix}0.1076&0.1309\\0.1003&0.1221\end{bmatrix},\qquad
+  \mat{Q} = \begin{bmatrix}0.5496&0.5380&0.6927\\0.5123&0.5016&0.6458\end{bmatrix}.
+\end{align*}
+
+Updated weights (identical in V5 and V6 at this point):
+\begin{gather*}
+  \mat{W}_R^{+}=\begin{bmatrix}0.1009&0.0010\\0.0007&0.1008\end{bmatrix},\quad
+  \mat{W}_I^{+}=\begin{bmatrix}0.5053&-0.2948&\phantom{-}0.1067\\0.2041&\phantom{-}0.4040&-0.0949\end{bmatrix},\\
+  \mat{W}_O^{+}=\begin{bmatrix}0.6224&0.4290\\0.5211&0.5273\end{bmatrix}.
+\end{gather*}
+\textbf{V5 stops here.}
+
+\subsection{Step \texorpdfstring{$k=2$}{k=2}: closed-loop replay (V6 only)}
+The buffer holds $t=1$ and $t=2$ ($M=2$). The replay starts from the observed window of $t=1$ and the state stored
+before it, $\vect{s}_0=[0.1,0.1]$, with the weights $\mat{W}^{+}$ above:
+\begin{center}
+\renewcommand{\arraystretch}{1.2}
+\begin{tabular}{cccccc}
+\toprule
+$j$ & input $\tilde{\vect{y}}_j$ & observed $\vect{y}_t$ & $\tilde{z}_j[n]$ (prediction) & target $\hi_{t+1}$ & error $\tilde e_j[n]$\\
+\midrule
+0 ($t=1$) & $[0.8000,\ 0.7900]$ & $[0.80,\ 0.79]$ & $0.2252$ & $0.77$ & $0.5448$\\
+1 ($t=2$) & $[0.7900,\ \mathbf{0.2252}]$ & $[0.79,\ 0.77]$ & $0.2718$ & $0.74$ & $0.4682$\\
+\bottomrule
+\end{tabular}
+\end{center}
+At $j=1$ the second input is the network's own prediction $0.2252$, not the measured $0.77$: this is the situation
+of the RUL rollout, which V5 never trains on. The states are $\tilde{\vect{s}}_0=[0.1903,0.2390]$,
+$\tilde{\vect{s}}_1=[0.3098,0.2093]$ and the learning signals $\tilde{\vect{\lambda}}_0=[0.2839,0.2873]$,
+$\tilde{\vect{\lambda}}_1=[0.2440,0.2469]$. Averaged corrections:
+\begin{gather*}
+  \tfrac1M\Delta\mat{W}_R=\begin{bmatrix}0.0188&0.0212\\0.0202&0.0231\end{bmatrix},\quad
+  \tfrac1M\Delta\mat{W}_I=\begin{bmatrix}0.1141&0.0851&0.1432\\0.1176&0.0830&0.1478\end{bmatrix},\\
+  \tfrac1M\Delta\mat{W}_O=\begin{bmatrix}0&0\\0.1244&0.1141\end{bmatrix}.
+\end{gather*}
+The first row of $\Delta\mat{W}_O$ is zero: the replay corrects only the fed-back output $n$. With
+\eqref{eq:cl} the V6 weights after step $k=2$ are
+\begin{gather*}
+  \mat{W}_R^{\text{V6}}=\begin{bmatrix}0.1011&0.0012\\0.0009&0.1010\end{bmatrix},\quad
+  \mat{W}_I^{\text{V6}}=\begin{bmatrix}0.5065&-0.2939&\phantom{-}0.1081\\0.2052&\phantom{-}0.4048&-0.0934\end{bmatrix},\\
+  \mat{W}_O^{\text{V6}}=\begin{bmatrix}0.6224&0.4290\\0.5335&0.5387\end{bmatrix},
+\end{gather*}
+and the real state is still $\vect{s}_2=[0.2322,0.3046]$ in both versions.
+
+\subsection{Effect on the next prediction (\texorpdfstring{$k=3$}{k=3})}
+Free run from the observed window $\vect{y}_3=[0.77,\,0.74]$ and the state $\vect{s}_2$:
+\begin{center}
+\renewcommand{\arraystretch}{1.2}
+\begin{tabular}{lccc}
+\toprule
+ & $\hat{\hi}_4$ & $\hat{\hi}_5$ & $\hat{\hi}_6$ \\
+\midrule
+V5 & 0.3154 & 0.3165 & 0.2441\\
+V6 & 0.3240 & 0.3261 & 0.2541\\
+true & 0.70 & 0.65 & -- \\
+\bottomrule
+\end{tabular}
+\end{center}
+Both versions are far from the truth because the toy network has seen two samples, but the replay moved the
+free-run predictions in the direction of the targets (by about $+0.009$ to $+0.010$). In the real model the same
+mechanism acts at every step, for every active granule, over $M\le H$ replayed steps.
+
+%======================================================================================================================
+\section{Remarks}
+%======================================================================================================================
+\begin{enumerate}
+  \item \textbf{The RUL is not a training target in either version.} The true RUL at step $k$ is only known after
+        the end of life, so using it would break causality. V6 targets the quantity the RUL is computed from: the
+        free-run HI trajectory. Hyperparameters (including $H$ and $c_\eta$ in \code{TedaOpt\_R8}) are selected by
+        the optimisation on WAPE$_{\text{RUL}}$ and WAPE$_{\text{HI}}$.
+  \item \textbf{Observed so far} (Bearing1\_1, parameters tuned for V5): $H=10$--$20$ with $c_\eta=1$ made both RUL
+        and HI worse (over-adaptation with $\eta_{\text{out}}=0.1$); $c_\eta=0.3$ was neutral. In the first
+        \code{TedaOpt\_R8} instance (Bearing1\_1 only, 21 rows), the best row has $H=0$. A joint search of $H$,
+        $c_\eta$ and $\eta_{\text{out}}$ over several bearings is needed before drawing conclusions.
+  \item \textbf{Open causality issue (V5 and V6).} The open-loop update \eqref{eq:rflo} at step $k$ uses the whole
+        $\vect{z}_k$, which contains $\hi_{k+2},\dots,\hi_{k+n_O}$, values not yet observed at step $k$. Every
+        prediction from step $k+1$ on therefore uses weights trained on data up to $n_O-1$ steps in the future.
+        The replay \eqref{eq:cl} does not have this problem (it uses only $\hi_{t+1}$, $t\le k$). A causal variant
+        would train at step $k$ on $(\vect{y}_{k-n_O+1},\vect{z}_{k-n_O+1})$, whose targets end at $\hi_{k+1}$.
+\end{enumerate}
+
+\end{document}

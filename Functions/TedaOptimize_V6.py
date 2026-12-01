@@ -26,7 +26,18 @@ Mudanças em relação à V5:
     - OptimizeSeq, SimSeq e OptimizeRho recebem cl_kw = None (padrão: sem malha fechada, resultados idênticos à V5)
       ou dict(cl_H=..., cl_eta=..., cl_every=...), repassado ao AutoCloud_V6. Os parâmetros da malha fechada são
       FIXOS (não otimizados). O nome dos estudos de OptimizeSeq não inclui cl_kw: use uma instância (pasta/banco)
-      separada para cada configuração; nos estudos do rho, cl_kw entra no identificador do modelo (_RhoPid).
+      separada para cada configuração; nos estudos do rho, cl_kw entra no identificador do modelo (_RhoPid);
+    - OptimizeSeq(clHS=[min, max], clEtaS=[min, max]): cl_H (inteiro) e cl_eta (grade de 0.005, exata com as 3 casas
+      decimais do Optimization.csv) entram no espaço de busca; sem faixa, o valor de cl_kw fica fixo (padrão: cl_H = 0,
+      cl_eta = 1.0). Os dois são sempre registrados como parâmetros do trial (como w) e o Optimization.csv ganha as
+      colunas cl_H e cl_eta logo após w (as 10 primeiras colunas de parâmetros não mudam: BestParams/BestParamsW
+      continuam compatíveis). cl_every não é otimizado (fixo em cl_kw);
+    - OptimizeSeq(mode='rul'): um objetivo, F_RUL = agg_b(WAPE_RUL_b) (só a RUL é minimizada), com restrição sobre o
+      HI: o trial é podado se o WAPE_HI final de algum rolamento passar de hi_max (padrão 0.1). Estudos rseq<agg>_;
+      tabela com 1ª coluna WAPE_RUL_<agg>. Os modos 'single' e 'multi' não mudam;
+    - BestParamsCL: (params, w, cl_kw) da melhor linha; OptimizeRho com csv_path usa o cl_H/cl_eta da linha;
+    - RowParams: (params, w, cl_kw) de qualquer linha (ou da melhor) de um Optimization.csv, para uso nos notebooks;
+      ConfigFromPath: state, feedback, wtaG e wtaP da otimização, lidos do nome da pasta da instância.
 
 Mudanças da V5 em relação à V4_8:
     - usa AutoCloud_V5 (rho_mode 'static', 'grid', 'grad' ou 'conformal'). As predições pontuais não dependem do rho:
@@ -68,8 +79,8 @@ from Functions.AutoCloud_V6 import AutoCloud, RefEoL
 from Functions.Utils import PrepareData, ParseParams
 from Functions.Utils_OPT_R2 import EarlyStoppingCallback, SelSampler, ProcessStart, ParetoFront
 
-__all__ = ['OptimizeSeq', 'SeqTable', 'ParetoTable', 'BestParams', 'BestParamsW', 'SimSeq',
-           'OptimizeRho', 'RhoTable', 'BestRho', 'RhoReplay']
+__all__ = ['OptimizeSeq', 'SeqTable', 'ParetoTable', 'BestParams', 'BestParamsW', 'BestParamsCL', 'RowParams',
+           'ConfigFromPath', 'SimSeq', 'OptimizeRho', 'RhoTable', 'BestRho', 'RhoReplay']
 
 
 def _WRange(w, wS):
@@ -123,7 +134,7 @@ def _Sampler(mode, seed, n_workers=1):
     # SelSampler; com vários workers no mesmo estudo, o TPE usa constant_liar: os trials em execução nos outros
     # processos entram no modelo com um valor pessimista, o que evita que todos sugiram a mesma região ao mesmo tempo
     if n_workers > 1 and mode is not None and str(mode).lower() == 'tpe':
-        return optuna.samplers.TPESampler(multivariate=True, group=True, n_startup_trials=1000, seed=seed,
+        return optuna.samplers.TPESampler(multivariate=True, group=True, n_startup_trials=500, seed=seed,
                                           constant_liar=True)
     return SelSampler(mode=mode, seed=seed)
 
@@ -220,10 +231,13 @@ def OptimizeSeq(
         feedback='symmetric',wtaG=False,wtaP=False,
         eol=0.3,w=1,wS=None,agg='mean',state='keep',
         OptReset=False,OptWarm=False,n_best=10,
-        folder='Optimization',write_table=True,worker=0,n_workers=1,mode='single',cl_kw=None):
+        folder='Optimization',write_table=True,worker=0,n_workers=1,mode='single',cl_kw=None,
+        clHS=None,clEtaS=None,hi_max=0.1):
 
     '''
         mode: 'single' (padrão) -> um objetivo: agg, sobre os rolamentos, de WAPE_RUL*WAPE_HI de cada rolamento;
+              'rul'             -> um objetivo: F_RUL = agg_b(WAPE_RUL_b) (só a RUL); restrição: trial podado se o
+                                   WAPE_HI final de algum rolamento for > hi_max. Estudos rseq<agg>_;
               'multi'           -> dois objetivos minimizados separadamente (frente de Pareto):
                                    F_RUL = agg_b(WAPE_RUL_b) e F_HI = agg_b(WAPE_HI_b) (sem normalização).
               Em 'multi': estudos com prefixo mseq<agg>_ (não se misturam com os seq<agg>_ do modo single no mesmo
@@ -251,7 +265,9 @@ def OptimizeSeq(
 
         Resultados em <folder>/<FileName>_<B1_1-B1_2>_restart[-<state>]_<feedback>_G<wtaG>P<wtaP>/ (optuna.db e mono/Optimization.csv).
         Optimization.csv: coluna do objetivo (WAPE_mean ou WAPE_sum), os 10 parâmetros (formato de ParseParams),
-        w e WAPE_RUL_<nome>, WAPE_HI_<nome> de cada rolamento.
+        w, cl_H, cl_eta e WAPE_RUL_<nome>, WAPE_HI_<nome> de cada rolamento.
+        cl_kw: treino em malha fechada fixo, dict(cl_H, cl_eta, cl_every) (None: desligado); clHS / clEtaS: faixas de
+              busca [min, max] de cl_H e cl_eta (substituem os valores de cl_kw; cl_eta em passos de 0.005).
         OptPrune: poda ao fim de cada rolamento (trial.report do objetivo parcial) e por limiares dentro do rolamento.
         write_table: False = não grava o Optimization.csv ao fim (execuções em paralelo no mesmo banco: a tabela é
               gerada uma única vez com SeqTable depois que todas terminam). Retorna None nesse caso.
@@ -266,8 +282,10 @@ def OptimizeSeq(
     '''
     if not data: raise ValueError('Informe data com pelo menos um rolamento: [(nome, RS, HI), ...].')
     if agg not in ('mean', 'sum'): raise ValueError("agg deve ser 'mean' ou 'sum'.")
-    if mode not in ('single', 'multi'): raise ValueError("mode deve ser 'single' ou 'multi'.")
+    if mode not in ('single', 'multi', 'rul'): raise ValueError("mode deve ser 'single', 'multi' ou 'rul'.")
     multi = mode == 'multi'
+    rulm = mode == 'rul'                            # só a RUL é minimizada; WAPE_HI final <= hi_max é restrição
+    if rulm and not hi_max > 0: raise ValueError('hi_max deve ser > 0.')
     if state not in ('keep', 'reset', 'fixed'): raise ValueError("state deve ser 'keep', 'reset' ou 'fixed'.")
     names_b = [str(d[0]) for d in data]
     if len(set(names_b)) != len(names_b): raise ValueError('Nomes de rolamentos repetidos em data.')
@@ -309,7 +327,7 @@ def OptimizeSeq(
         print(f'nO limitado a {nOS} para que o fluxo de todos os rolamentos alcance o EoL.')
     if nOS[0] > nOS[1]: raise ValueError(f'nOS inválido: o limite para alcançar o EoL é nO <= {nO_max}.')
 
-    obj_name = f'SCORE_{agg}' if multi else f'WAPE_{agg}'
+    obj_name = f'SCORE_{agg}' if multi else (f'WAPE_RUL_{agg}' if rulm else f'WAPE_{agg}')
     study_dir = os.path.join(folder, FileName, 'mono')
     os.makedirs(study_dir, exist_ok=True)
     out_path = os.path.join(study_dir, 'Optimization.csv')
@@ -324,6 +342,12 @@ def OptimizeSeq(
     nL_cur = None                                   # nº de camadas da rodada atual (laço abaixo)
     seen_cur = {}                                   # combinações já testadas no estudo atual (_Seen; atualizado por _Track)
     Agg = (lambda v: float(np.mean(v))) if agg == 'mean' else (lambda v: float(np.sum(v)))
+    # Treino em malha fechada (AutoCloud_V6): valores fixos de cl_kw; clHS/clEtaS = faixas de busca de cl_H e cl_eta
+    cl0 = dict(cl_H=0, cl_eta=1.0, cl_every=1)
+    cl0.update(cl_kw or {})
+    if clHS is not None and not 0 <= clHS[0] <= clHS[1]: raise ValueError(f'clHS inválido: {clHS} (requer 0 <= min <= max).')
+    if clEtaS is not None and not 0 < clEtaS[0] <= clEtaS[1]:
+        raise ValueError(f'clEtaS inválido: {clEtaS} (requer 0 < min <= max).')
 
     def objective(trial):
         m = trial.suggest_float('m', mS[0], mS[1],step=0.0125)
@@ -338,6 +362,11 @@ def OptimizeSeq(
         act = trial.suggest_int('act', actS[0], actS[1])
         mO = trial.suggest_int('mO', max(1, mOS[0]), min(mOS[1], nI)) 
         w_ = trial.suggest_int('w', wS[0], wS[1])          # janela do DSI (fixa quando wS = None)
+        # malha fechada: buscados com clHS/clEtaS ou fixos (cl_kw), sempre registrados no banco (como w)
+        cl_H = trial.suggest_int('cl_H', clHS[0], clHS[1]) if clHS is not None else \
+            trial.suggest_int('cl_H', int(cl0['cl_H']), int(cl0['cl_H']))
+        cl_eta = trial.suggest_float('cl_eta', clEtaS[0], clEtaS[1], step=0.005) if clEtaS is not None else \
+            trial.suggest_float('cl_eta', float(cl0['cl_eta']), float(cl0['cl_eta']))
         if mO > nI: raise TrialPruned()
         prev = _Lookup(seen_cur, trial, n_workers)
         if prev is not None: return _Repeat(trial, prev)   # combinação já testada: reutiliza o resultado, sem simular
@@ -351,7 +380,8 @@ def OptimizeSeq(
             ds.append((nm, X, Y, Z, ref, J, L))
 
         teda = AutoCloud(m=m,nI=nI,nR=nR,nO=nO,mO=mO,ηS=[N1,N2,N3],act=act,
-                         tau=τ,eol=eol,ref=ds[0][4],wtaG=wtaG,wtaP=wtaP,feedback=feedback,**(cl_kw or {}))
+                         tau=τ,eol=eol,ref=ds[0][4],wtaG=wtaG,wtaP=wtaP,feedback=feedback,
+                         cl_H=cl_H,cl_eta=cl_eta,cl_every=int(cl0['cl_every']))
         errs, rs, hs = [], [], []
         for b, (nm, X, Y, Z, ref, J, L) in enumerate(ds):
             if b > 0: teda.restart(ref, state=state, x0=Y[0])   # mantém grânulos, pesos e modelo do erro; zera RUL/HI/WAPE
@@ -367,17 +397,20 @@ def OptimizeSeq(
             trial.set_user_attr(f'WAPE_RUL_{nm}', wR)
             trial.set_user_attr(f'WAPE_HI_{nm}', wH)
             
-            #wR = (wR - 0)/(0.3 - 0)
+            #wR = (wR - 0)/(
+            # 0.3 - 0)
             #wH = (wH - 0)/(0.2 - 0) 
             errs.append(wR * wH)
             #errs.append(wR + wH)
             rs.append(wR); hs.append(wH)             # mode='multi': objetivos separados
+            if rulm and wH > hi_max: raise TrialPruned()   # mode='rul': restrição sobre o WAPE_HI final do rolamento
 
             if OptPrune and not multi:
-                trial.report(Agg(errs), b)           # objetivo parcial ao fim de cada rolamento
+                trial.report(Agg(rs) if rulm else Agg(errs), b)   # objetivo parcial ao fim de cada rolamento
                 if trial.should_prune(): raise TrialPruned()
         if multi: return Agg(rs), Agg(hs)
-        else: return Agg(errs)
+        if rulm: return Agg(rs)
+        return Agg(errs)
 
     for nL in range(nLS[0], nLS[1] + 1):
         nL_cur = nL
@@ -437,8 +470,8 @@ def OptimizeSeq(
 
 
 def _SeqPrefix(agg, mode='single'):
-    # Prefixo dos estudos de OptimizeSeq no banco: seq<agg>_ (single, como antes) ou mseq<agg>_ (multi)
-    return f'seq{agg}_' if mode == 'single' else f'mseq{agg}_'
+    # Prefixo dos estudos de OptimizeSeq no banco: seq<agg>_ (single, como antes), mseq<agg>_ (multi) ou rseq<agg>_ (rul)
+    return {'single': f'seq{agg}_', 'multi': f'mseq{agg}_', 'rul': f'rseq{agg}_'}[mode]
 
 
 def _SeqRows(db_path, names_b, agg, mode, w):
@@ -448,7 +481,7 @@ def _SeqRows(db_path, names_b, agg, mode, w):
     multi = mode == 'multi'
     storage = _Storage(db_path)
     prefix = _SeqPrefix(agg, mode)
-    obj_name = f'SCORE_{agg}' if multi else f'WAPE_{agg}'
+    obj_name = f'SCORE_{agg}' if multi else (f'WAPE_RUL_{agg}' if mode == 'rul' else f'WAPE_{agg}')
     obj_cols = [f'OBJ_RUL_{agg}', f'OBJ_HI_{agg}'] if multi else []
     seg_cols = [c for nm in names_b for c in (f'WAPE_RUL_{nm}', f'WAPE_HI_{nm}')]
     rows = []
@@ -457,7 +490,8 @@ def _SeqRows(db_path, names_b, agg, mode, w):
         for t in _Complete(optuna.load_study(study_name=name, storage=storage)):
             p = t.params
             nR_list = [p[f'nR_layer_{l}'] for l in range(p['n_layers'])]
-            prm = [p['m'],p['nI'],str(nR_list),p['nO'],p['mO'],p['N1'],p['N2'],p['N3'],p['τ'],p['act'],p.get('w', w)]
+            prm = [p['m'],p['nI'],str(nR_list),p['nO'],p['mO'],p['N1'],p['N2'],p['N3'],p['τ'],p['act'],p.get('w', w),
+                   p.get('cl_H', 0), p.get('cl_eta', 1.0)]   # malha fechada (V6); trials sem os parâmetros: desligada
             # 1ª coluna: multi -> SCORE_<agg> = F_RUL = agg_b(WAPE_RUL_b) (1º objetivo); single -> o objetivo
             rows.append([float(t.values[0]) if multi else _Score(t)] + prm + (list(t.values) if multi else [])
                         + [t.user_attrs.get(c, np.nan) for c in seg_cols] + [p['n_layers']])
@@ -468,7 +502,7 @@ def _SeqRows(db_path, names_b, agg, mode, w):
     return df
 
 
-_PRM_NAMES = ['m', 'nI', 'nR', 'nO', 'mO', 'N1', 'N2', 'N3', 'TAU', 'activation', 'w']
+_PRM_NAMES = ['m', 'nI', 'nR', 'nO', 'mO', 'N1', 'N2', 'N3', 'TAU', 'activation', 'w', 'cl_H', 'cl_eta']
 
 
 def SeqTable(db_path, names_b, agg='mean', n_best=10, out_path=None, w=1, mode='single'):
@@ -480,7 +514,8 @@ def SeqTable(db_path, names_b, agg='mean', n_best=10, out_path=None, w=1, mode='
         names_b : nomes dos rolamentos, na ordem (ex.: ['B1_1', 'B1_2']).
         out_path: caminho do .csv; None = <pasta do banco>/mono/Optimization.csv.
         w       : valor da coluna w para trials sem o parâmetro 'w' (bancos da V4_7 ou anteriores).
-        mode    : 'single' (estudos seq<agg>_) ou 'multi' (estudos mseq<agg>_ de OptimizeSeq(mode='multi')).
+        mode    : 'single' (estudos seq<agg>_), 'multi' (estudos mseq<agg>_ de OptimizeSeq(mode='multi')) ou 'rul'
+                  (estudos rseq<agg>_; 1ª coluna WAPE_RUL_<agg>).
     Colunas gravadas: objetivo (WAPE_<agg>; multi: SCORE_<agg> = F_RUL = agg_b(WAPE_RUL_b), média (ou soma) do WAPE_RUL
     final dos rolamentos, o menor valor está na frente de Pareto; a otimização continua minimizando F_RUL e F_HI),
     os parâmetros, w, WAPE_RUL_<b> de todos os rolamentos e depois WAPE_HI_<b> de todos (na ordem da sequência), finais e sem normalização
@@ -490,13 +525,13 @@ def SeqTable(db_path, names_b, agg='mean', n_best=10, out_path=None, w=1, mode='
     Pareto (os objetivos e a marcação da frente ficam em ParetoTable, não no .csv).
     '''
     if agg not in ('mean', 'sum'): raise ValueError("agg deve ser 'mean' ou 'sum'.")
-    if mode not in ('single', 'multi'): raise ValueError("mode deve ser 'single' ou 'multi'.")
+    if mode not in ('single', 'multi', 'rul'): raise ValueError("mode deve ser 'single', 'multi' ou 'rul'.")
     multi = mode == 'multi'
     if not os.path.exists(db_path): raise FileNotFoundError(f'{db_path} não encontrado.')
     if out_path is None:
         os.makedirs(os.path.join(os.path.dirname(db_path), 'mono'), exist_ok=True)
         out_path = os.path.join(os.path.dirname(db_path), 'mono', 'Optimization.csv')
-    obj_name = f'SCORE_{agg}' if multi else f'WAPE_{agg}'
+    obj_name = f'SCORE_{agg}' if multi else (f'WAPE_RUL_{agg}' if mode == 'rul' else f'WAPE_{agg}')
     obj_cols = [f'OBJ_RUL_{agg}', f'OBJ_HI_{agg}']
     # WAPE_RUL de todos os rolamentos lado a lado, depois os WAPE_HI (ordem da sequência)
     cols = [obj_name] + _PRM_NAMES + [f'WAPE_RUL_{nm}' for nm in names_b] + [f'WAPE_HI_{nm}' for nm in names_b]
@@ -573,6 +608,62 @@ def BestParamsW(csv_path, w=1):
     return params, int(row['w']) if 'w' in df.columns else int(w)
 
 
+def RowParams(src, i=None, cl_every=1, w=1):
+    '''
+    Parâmetros de uma linha de um Optimization.csv de OptimizeSeq (V4_8 a V6), prontos para simular o mesmo modelo do
+    trial: (params, w, cl_kw).
+        src     : caminho do Optimization.csv ou o DataFrame lido dele.
+        i       : posição da linha (0, 1, ..., como df.iloc[i]); None = melhor linha (menor valor da 1ª coluna).
+        params  : [m, nI, nR, nO, mO, N1, N2, N3, τ, act] (formato de ParseParams), com m de volta à grade do passo
+                  (_SnapM: a tabela grava m com 3 casas decimais).
+        w       : janela do DSI da linha (coluna 'w'; tabelas sem ela: o w informado).
+        cl_kw   : dict(cl_H, cl_eta, cl_every) da linha (colunas da V6); tabelas sem as colunas: malha fechada desligada
+                  (cl_H = 0). cl_every não está na tabela: use o mesmo valor da otimização.
+    '''
+    df = pd.read_csv(src) if isinstance(src, (str, os.PathLike)) else src
+    if i is None:
+        row = df.sort_values(df.columns[0], ascending=True).iloc[0]
+    else:
+        if not -len(df) <= int(i) < len(df):
+            raise IndexError(f'linha {i} fora da tabela ({len(df)} linhas: i = 0 ... {len(df) - 1}).')
+        row = df.iloc[int(i)]
+    w_ = int(row['w']) if 'w' in df.columns else int(w)
+    cl = _RowCL(row, cl_every) or dict(cl_H=0, cl_eta=1.0, cl_every=int(cl_every))
+    return _Parse10(row.iloc[1:11].values, w_), w_, cl
+
+
+def ConfigFromPath(path):
+    '''
+    Configuração da otimização lida do nome da pasta da instância (OptimizeSeq / TedaOpt_Rn):
+    <script>_<instancia>_<B1_1-B1_2>_restart[-<state>]_<feedback>_G<wtaG>P<wtaP>.
+    path: pasta da instância ou qualquer arquivo dentro dela (ex.: mono/Optimization.csv).
+    Retorna dict(state, feedback, wtaG, wtaP, bearings), para simular com a mesma configuração dos trials.
+    '''
+    import re
+    for part in reversed(os.path.normpath(os.path.abspath(path)).split(os.sep)):
+        m_ = re.search(r'_((?:B\d+_\d+-?)+)_restart(?:-(keep|reset|fixed))?_(symmetric|random)_G([01])P([01])$', part)
+        if m_:
+            return dict(state=m_.group(2) or 'keep', feedback=m_.group(3), wtaG=m_.group(4) == '1',
+                        wtaP=m_.group(5) == '1', bearings=m_.group(1).split('-'))
+    raise ValueError(f'{path}: nenhuma pasta no formato <...>_restart[-<state>]_<feedback>_G<0|1>P<0|1>.')
+
+
+def _RowCL(row, cl_every=1):
+    # cl_kw de uma linha do Optimization.csv (colunas cl_H e cl_eta da V6); None se a tabela não tem as colunas
+    if 'cl_H' not in row.index or 'cl_eta' not in row.index: return None
+    return dict(cl_H=int(row['cl_H']), cl_eta=float(row['cl_eta']), cl_every=int(cl_every))
+
+
+def BestParamsCL(csv_path, w=1, cl_every=1):
+    '''Como BestParamsW, mais o treino em malha fechada da mesma linha: (params, w, cl_kw), com
+    cl_kw = dict(cl_H, cl_eta, cl_every) pronto para SimSeq(..., cl_kw=cl_kw) ou AutoCloud(..., **cl_kw).
+    cl_every não está na tabela (não é otimizado): use o mesmo valor da otimização. Tabelas sem as colunas cl_H/cl_eta
+    (V5 ou anteriores): cl_kw = None (sem malha fechada).'''
+    df = pd.read_csv(csv_path)
+    row = df.sort_values(df.columns[0], ascending=True).iloc[0]
+    return _Parse10(row.iloc[1:11].values), (int(row['w']) if 'w' in df.columns else int(w)), _RowCL(row, cl_every)
+
+
 def SimSeq(params, data, state='keep', mode_rul='interval', rho=0.1, intr_state='carry',
            eol=0.3, w=1, feedback='symmetric', wtaG=False, wtaP=False, store=True, on_end=None, rho_kw=None,
            cl_kw=None):
@@ -622,15 +713,16 @@ _RHO_COLS = ['rho', 'rho_lam', 'rho_eta', 'rho_T', 'rho_beta', 'rho_kappa', 'rho
 
 
 def _RhoParams(csv_path, row, params, w):
-    # Parâmetros do modelo: diretamente (params, w) ou de uma linha do Optimization.csv de OptimizeSeq
+    # Parâmetros do modelo: diretamente (params, w) ou de uma linha do Optimization.csv de OptimizeSeq;
+    # 3º valor: cl_kw da linha (colunas cl_H/cl_eta da V6) ou None
     if params is not None:
         if w is None: raise ValueError('Informe w junto com params.')
-        return list(params), int(w)
+        return list(params), int(w), None
     if csv_path is None: raise ValueError('Informe csv_path (Optimization.csv de OptimizeSeq) ou params e w.')
-    if row is None: return BestParamsW(csv_path)
+    if row is None: return BestParamsCL(csv_path)
     df = pd.read_csv(csv_path)
     r = df.loc[row] if row in df.index else df.iloc[int(row)]
-    return _Parse10(r.iloc[1:11].values), int(r['w']) if 'w' in df.columns else 1
+    return _Parse10(r.iloc[1:11].values), (int(r['w']) if 'w' in df.columns else 1), _RowCL(r)
 
 
 def _RhoPid(params, w, names_b, state, eol, feedback, wtaG, wtaP, cl_kw=None):
@@ -740,7 +832,8 @@ def OptimizeRho(
     kappaS, alphaS = kappaS or [1e-3, 0.5], alphaS or [0.01, 0.5]
     if not 0 < rhoS[0] <= rhoS[1]: raise ValueError(f'rhoS inválido: {rhoS} (requer 0 < min <= max).')
 
-    params, w = _RhoParams(csv_path, row, params, w)
+    params, w, cl_row = _RhoParams(csv_path, row, params, w)
+    if cl_kw is None: cl_kw = cl_row        # malha fechada da linha escolhida do Optimization.csv (V6)
     names_b = [str(d[0]) for d in data]
     if folder is None:
         if csv_path is None: raise ValueError('Informe folder (pasta da instância) quando params é passado diretamente.')

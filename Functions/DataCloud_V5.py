@@ -93,6 +93,7 @@ class DataCloud:
 			self.t.append(t)
 			self.x.append(x)
 			self.xid.append(self.ID)
+			#print(self.xid[-1])
 
 	def AdjustBounds(self, x, k, density=False):
 			dim = self.dim

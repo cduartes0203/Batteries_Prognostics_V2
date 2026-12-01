@@ -1,9 +1,29 @@
 '''
-Otimização do modelo AutoCloud_V5 em uma SEQUÊNCIA de um ou mais rolamentos (ex.: Bearing1_1 -> Bearing1_2):
-o mesmo modelo assimila o primeiro rolamento até o EoL; antes de cada rolamento seguinte, AutoCloud.restart zera
-RUL/HI/WAPE e mantém grânulos, pesos das RNNs e modelo do erro (procedimento de Teda_R04 / TedaOptimize_V5.OptimizeSeq).
+TedaOpt_R7 (versão de 30/11/2026): cópia do TedaOpt_R8 que minimiza APENAS o WAPE da RUL, com restrição sobre o HI.
+    - --mode rul (padrão neste script): um objetivo, F_RUL = agg_b(WAPE_RUL_b) (média, ou soma, sobre os
+      rolamentos); o trial é podado se o WAPE_HI FINAL de algum rolamento passar de --hi_max (padrão 0.1).
+      Estudos rseq<agg>_ (TedaOptimize_V6.OptimizeSeq(mode='rul')); Optimization.csv com 1ª coluna WAPE_RUL_<agg>.
+      Os modos single e multi do R8 continuam disponíveis (--mode single|multi).
+    - Mesmo modelo, argumentos e etapas do R8 (AutoCloud_V6, malha fechada --clHS/--clEtaS, plot, test, table).
+    - Gráficos em IMAGES\\TedaOpt_R7\\; .bat em TedaOpt\\TedaOpt_R7.bat. A versão anterior do TedaOpt_R7 foi
+      substituída por esta.
+Histórico do TedaOpt_R8 (base desta versão):
 
-Mudanças em relação ao R6:
+Otimização do modelo AutoCloud_V6 em uma SEQUÊNCIA de um ou mais rolamentos (ex.: Bearing1_1 -> Bearing1_2):
+o mesmo modelo assimila o primeiro rolamento até o EoL; antes de cada rolamento seguinte, AutoCloud.restart zera
+RUL/HI/WAPE e mantém grânulos, pesos das RNNs e modelo do erro (procedimento de Teda_R5 / TedaOptimize_V6.OptimizeSeq).
+
+Mudanças em relação ao R7:
+    - usa TedaOptimize_V6 / AutoCloud_V6 (RNNs eRNN_R5): treino em malha fechada opcional das RNNs (após cada fit,
+      repetição causal de até cl_H passos em previsão livre, com as taxas η multiplicadas por cl_eta);
+    - faixas de busca --clHS MIN MAX (cl_H, inteiro >= 0; 0 = sem malha fechada) e --clEtaS MIN MAX (cl_eta > 0, em
+      passos de 0.005). Sem a faixa, o valor fica fixo em --cl_H / --cl_eta (padrão 0 e 1.0: sem malha fechada,
+      resultados iguais aos do R7). Faixa com MIN = MAX também fixa o valor. --cl_every (padrão 1) não é otimizado;
+    - Optimization.csv ganha as colunas cl_H e cl_eta logo após w; as etapas plot e test usam o cl_H/cl_eta de cada
+      linha (BestParamsCL) e o --cl_every desta execução (use o mesmo da otimização);
+    - gráficos em IMAGES\TedaOpt_R8\; .bat em TedaOpt\TedaOpt_R8.bat.
+
+Mudanças do R7 em relação ao R6:
     - usa TedaOptimize_V5 / AutoCloud_V5. OptimizeSeq é o mesmo da V4_8 (as predições pontuais não dependem do rho):
       mesmos estudos, objetivos e tabelas; a etapa plot (SimSeq) usa o rho estático --rho (rho_mode='static').
       A otimização do rho (OptimizeRho, TedaOptimize_V5) ainda não está neste script;
@@ -67,16 +87,16 @@ Mudanças do R4 em relação ao R3:
       A janela de uma faixa pode ser fechada; o controle avisa e segue com as demais (os trials concluídos ficam no banco).
 
 Retomada (mesma --instancia, mesmos rolamentos, --state, --mode, --agg e faixas de busca): os estudos continuam do banco.
-Pode usar o mesmo --seed: a semente efetiva de cada estudo muda com o nº de trials já armazenados (TedaOptimize_V5._Seed),
+Pode usar o mesmo --seed: a semente efetiva de cada estudo muda com o nº de trials já armazenados (TedaOptimize_V6._Seed),
 e combinações já testadas são reaproveitadas em vez de simuladas de novo. A semente efetiva é exibida em cada estudo.
 
 Etapas (--stage):
-    model : OptimizeSeq -> hiperparâmetros [m, nI, nR, nO, mO, N1, N2, N3, τ, act] e w; para CADA nº de camadas da faixa
+    model : OptimizeSeq -> hiperparâmetros [m, nI, nR, nO, mO, N1, N2, N3, τ, act], w, cl_H e cl_eta; para CADA nº de camadas da faixa
             --nLS, n_study sessões de n_trials trials. Objetivo (--mode single) = média (--agg mean) ou soma
             (--agg sum), sobre os rolamentos, de WAPE_RUL*WAPE_HI final de cada rolamento (predições
             pontuais); --mode multi: F_RUL e F_HI separados (ver acima).
     plot  : simulação final com o melhor modelo (SimSeq, RUL intervalar com --rho e --intr_state) e gráficos de
-            PlotSimulation de cada rolamento em IMAGES\\TedaOpt_R7\\ (.png); --mode multi: também a frente de Pareto.
+            PlotSimulation de cada rolamento em IMAGES\\TedaOpt_R8\\ (.png); --mode multi: também a frente de Pareto.
     table : apenas reconstrói o mono\\Optimization.csv a partir do optuna.db (SeqTable), sem executar trials; usado ao fim
             das execuções em paralelo (uma janela por faixa de nº de camadas, mesmo banco, com --table 0).
     test  : avaliação em rolamentos que a otimização nunca viu (--test_bearings, padrão 1_3 1_4 1_5), com os
@@ -84,18 +104,18 @@ Etapas (--stage):
             aprendendo online (causal). --test_warm 1: percorre antes os rolamentos de --bearings. Compara com
             referências causais nos mesmos passos e pesos (persistência para o HI; tendência linear de --ref_win
             amostras para a RUL). Resultados em <instância>\\test\\Test_<rolamentos de teste>.csv e gráficos do modelo
-            escolhido em IMAGES\\TedaOpt_R7\\<instância>_test_<i>_<rolamento>.png. Não faz parte de all.
-            (ou TedaOpt\\TedaOpt_R7_Test.bat)
+            escolhido em IMAGES\\TedaOpt_R8\\<instância>_test_<i>_<rolamento>.png. Não faz parte de all.
     all   : model e plot, em ordem (padrão).
 Estado recorrente das RNNs no início de cada rolamento seguinte (--state): keep (padrão), reset ou fixed (AutoCloud.restart).
 
 Uso (na pasta principal):
-    .venv\\Scripts\\python.exe -X utf8 TedaOpt_R7.py --bearings 1_1 1_2 --instancia teste1 --sampler tpe
+    .venv\\Scripts\\python.exe -X utf8 TedaOpt_R8.py --bearings 1_1 1_2 --instancia teste1 --sampler tpe
                                                --n_trials 1000 --nLS 1 3 --mS 1.75 2.05 --wS 1 5 --mode multi
-    (ou TedaOpt\\TedaOpt_R7.bat, apenas etapa model: sem argumentos pergunta cada valor; --help lista os argumentos)
+                                               --clHS 0 20 --clEtaS 0.05 1.0
+    (ou TedaOpt\\TedaOpt_R8.bat, apenas etapa model: sem argumentos pergunta cada valor; --help lista os argumentos)
 Dados: Dataset\\DSIR1n\\B<b>.csv (DSI) e Dataset\\HI1\\Bearing<b>.csv (HI, coluna PC1), b = 1_1, 1_2, ...
-Resultados: Optimization\\TedaOpt_R7_<instancia>_<B1_1-B1_2>_restart[-<state>]_<feedback>_G<wtaG>P<wtaP>\\
-            (optuna.db, mono\\Optimization.csv) e IMAGES\\TedaOpt_R7\\<mesmo nome>_<i>_<rolamento>.png
+Resultados: Optimization\\TedaOpt_R8_<instancia>_<B1_1-B1_2>_restart[-<state>]_<feedback>_G<wtaG>P<wtaP>\\
+            (optuna.db, mono\\Optimization.csv) e IMAGES\\TedaOpt_R8\\<mesmo nome>_<i>_<rolamento>.png
             (--mode multi: também <mesmo nome>_pareto.png)
 '''
 import os
@@ -112,9 +132,9 @@ matplotlib.use('Agg')                       # gráficos salvos em arquivo, sem j
 import matplotlib.pyplot as plt
 import pandas as pd
 import numpy as np
-from Functions.TedaOptimize_V5 import OptimizeSeq, SeqTable, ParetoTable, BestParamsW, SimSeq, _Parse10
-from Functions.TedaOptimize_V4_9 import RefWAPE      # referências (persistência / tendência linear) da etapa test
-from Functions.AutoCloud_V5 import RefEoL
+from Functions.TedaOptimize_V6 import OptimizeSeq, SeqTable, ParetoTable, BestParamsCL, SimSeq, _Parse10, _RowCL
+from Functions.TedaOptimize_V4_9 import RefWAPE      
+from Functions.AutoCloud_V6 import RefEoL
 from Functions.Utils import PrepareData
 from Functions.Utils_OPT_R2 import ClearRuntime
 from Functions.TedaGraphs import PlotSimulation
@@ -123,15 +143,17 @@ from Functions.TedaGraphs import PlotSimulation
 SAMPLERS = ['random', 'tpe', 'gp', 'nsgaii', 'auto', 'none']
 R2 = dict(nargs=2, metavar=('MIN', 'MAX'))
 
-parser = argparse.ArgumentParser(description='Otimização do AutoCloud_V4_6 em uma sequência de rolamentos (restart).')
+parser = argparse.ArgumentParser(description='Otimização do AutoCloud_V6 em uma sequência de rolamentos (restart).')
 # --- Execução
 g = parser.add_argument_group('execução')
 g.add_argument("--instancia", default="principal", help="sufixo do nome da pasta de resultados (padrão: principal)")
 g.add_argument("--stage", default="all", choices=['all', 'model', 'table', 'plot', 'test'],
                help="etapa(s) executada(s); test = avaliação nos rolamentos --test_bearings (padrão: all)")
-g.add_argument("--mode", default="single", choices=['single', 'multi'],
-               help="single = um objetivo, agg de WAPE_RUL*WAPE_HI; multi = dois objetivos, "
-                    "F_RUL = agg(WAPE_RUL) e F_HI = agg(WAPE_HI), frente de Pareto (padrão: single)")
+g.add_argument("--mode", default="rul", choices=['rul', 'single', 'multi'],
+               help="rul = um objetivo, agg de WAPE_RUL, com restrição WAPE_HI final <= --hi_max em cada rolamento; "
+                    "single = agg de WAPE_RUL*WAPE_HI; multi = F_RUL e F_HI separados, frente de Pareto (padrão: rul)")
+g.add_argument("--hi_max", default=0.1, type=float,
+               help="--mode rul: trial podado se o WAPE_HI final de algum rolamento for maior que hi_max (padrão: 0.1)")
 g.add_argument("--agg", default="mean", choices=['mean', 'sum'],
                help="agregação sobre os rolamentos: média ou soma (padrão: mean)")
 g.add_argument("--bearings", nargs='+', default=['1_1', '1_2'], metavar='B',
@@ -195,6 +217,16 @@ g.add_argument("--wS", type=int, default=None, **R2, help="faixa da janela w do 
 g.add_argument("--rho", default=0.1, type=float, help="rho estático da simulação final, etapa plot (padrão: 0.1)")
 g.add_argument("--intr_state", default="carry", choices=['carry', 'reset'],
                help="estado intervalar da RUL intervalar, etapa plot (padrão: carry)")
+# --- Treino em malha fechada das RNNs (AutoCloud_V6 / eRNN_R5)
+g = parser.add_argument_group('treino em malha fechada (AutoCloud_V6 / eRNN_R5)')
+g.add_argument("--clHS", type=int, default=None, **R2,
+               help="faixa de cl_H, passos da repetição em previsão livre (0 = sem malha fechada) (padrão: fixo = --cl_H)")
+g.add_argument("--clEtaS", type=float, default=None, **R2,
+               help="faixa de cl_eta, multiplicador das taxas η na repetição, passos de 0.005 (padrão: fixo = --cl_eta)")
+g.add_argument("--cl_H", default=0, type=int, help="cl_H fixo quando --clHS não é informado (padrão: 0, sem malha fechada)")
+g.add_argument("--cl_eta", default=1.0, type=float, help="cl_eta fixo quando --clEtaS não é informado (padrão: 1.0)")
+g.add_argument("--cl_every", default=1, type=int,
+               help="repetição a cada cl_every passos; não otimizado (use o mesmo valor em plot/test) (padrão: 1)")
 parser.add_argument("--done", default=None, help=argparse.SUPPRESS)   # uso interno: janela de uma faixa (arquivo de término)
 parser.add_argument("--worker", default=0, type=int, help=argparse.SUPPRESS)      # uso interno: nº do worker (0, 1, ...)
 parser.add_argument("--n_workers", default=1, type=int, help=argparse.SUPPRESS)   # uso interno: workers por estudo
@@ -222,6 +254,11 @@ if args.n_trials < 1 or args.n_study < 1: parser.error('n_trials e n_study devem
 if args.n_best < 1: parser.error('n_best deve ser >= 1')
 if args.workers < 1: parser.error('workers deve ser >= 1')
 if args.rho < 0: parser.error('rho deve ser >= 0')
+if not args.hi_max > 0: parser.error('hi_max deve ser > 0')
+if args.clHS is not None: check('clHS', args.clHS, 0)
+if args.clEtaS is not None and not 0 < args.clEtaS[0] <= args.clEtaS[1]:
+    parser.error(f'clEtaS: requer 0 < MIN <= MAX (recebido {args.clEtaS[0]} {args.clEtaS[1]})')
+if args.cl_H < 0 or args.cl_eta <= 0 or args.cl_every < 1: parser.error('requer cl_H >= 0, cl_eta > 0 e cl_every >= 1')
 if len(args.bearings) < 1: parser.error('--bearings: informe pelo menos um rolamento')
 if len(set(args.bearings)) != len(args.bearings): parser.error('--bearings: rolamentos repetidos')
 if args.stage == 'test':
@@ -239,6 +276,7 @@ FEEDBACK = args.feedback    # 'symmetric' (gradiente no passo atual) ou 'random'
 WTAG, WTAP = bool(args.wtaG), bool(args.wtaP)   # configuração principal: 0 0, soma ponderada dos grânulos (eq. 36)
 EOL = args.eol              # limiar de fim de vida (EoL) do HI
 W = args.w                  # janela do DSI em cada X_k sem --wS (nº de amostras do RS; PrepareData/WindowDSI)
+CLKW = dict(cl_H=args.cl_H, cl_eta=args.cl_eta, cl_every=args.cl_every)   # malha fechada fixa (sem --clHS/--clEtaS)
 FOLDER = 'Optimization'
 IMAGES = os.path.join('IMAGES', ScriptName)   # gráficos em IMAGES\<nome deste script>\ (apenas .png)
 
@@ -268,7 +306,7 @@ def StageModel(data, reset=None):
                 feedback=FEEDBACK, wtaG=WTAG, wtaP=WTAP, eol=EOL, w=W, wS=args.wS, agg=args.agg, state=args.state,
                 OptReset=bool(args.reset) if reset is None else reset, OptWarm=bool(args.warm), n_best=args.n_best,
                 folder=FOLDER, write_table=bool(args.table), worker=args.worker, n_workers=args.n_workers,
-                mode=args.mode)
+                mode=args.mode, cl_kw=CLKW, clHS=args.clHS, clEtaS=args.clEtaS, hi_max=args.hi_max)
 
 
 def ResetStudies(data):
@@ -281,7 +319,7 @@ def ResetStudies(data):
     names = set(optuna.get_all_study_names(storage))
     for nL in range(args.nLS[0], args.nLS[1] + 1):
         for i in range(args.n_study):
-            name = f'{"seq" if args.mode == "single" else "mseq"}{args.agg}_L{nL}-{nL}_s{i + 1}'   # _SeqPrefix
+            name = f'{ {"single": "seq", "multi": "mseq", "rul": "rseq"}[args.mode] }{args.agg}_L{nL}-{nL}_s{i + 1}'   # _SeqPrefix
             if name in names:
                 optuna.delete_study(study_name=name, storage=storage)
                 print(f'  {name}: estudo anterior apagado (--reset 1).')
@@ -312,6 +350,10 @@ def WorkerArgv(nl, done, k, n_trials):
             '--mS', *s(a.mS), '--nLS', *s(nl), '--nRS', *s(a.nRS), '--nIS', *s(a.nIS), '--nOS', *s(a.nOS),
             '--mOS', *s(a.mOS), '--N1S', *s(a.N1S), '--N2S', *s(a.N2S), '--N3S', *s(a.N3S), '--tauS', *s(a.tauS),
             '--actS', *s(a.actS), '--w', str(a.w), *(['--wS', *s(a.wS)] if a.wS is not None else []),
+            '--cl_H', str(a.cl_H), '--cl_eta', str(a.cl_eta), '--cl_every', str(a.cl_every),
+            '--hi_max', str(a.hi_max),
+            *(['--clHS', *s(a.clHS)] if a.clHS is not None else []),
+            *(['--clEtaS', *s(a.clEtaS)] if a.clEtaS is not None else []),
             '--worker', str(k), '--n_workers', str(a.workers), '--done', done]
 
 
@@ -390,6 +432,11 @@ def Worker(data):
     sys.exit(rc)
 
 
+def ObjName():
+    # 1ª coluna do Optimization.csv de cada modo (TedaOptimize_V6.SeqTable)
+    return {'single': f'WAPE_{args.agg}', 'multi': f'SCORE_{args.agg}', 'rul': f'WAPE_RUL_{args.agg}'}[args.mode]
+
+
 def StageTable(data):
     db = os.path.abspath(os.path.join(FOLDER, Tag(data), 'optuna.db'))
     if not os.path.exists(db): raise FileNotFoundError(f'{db} não encontrado: a etapa model ainda não foi executada.')
@@ -430,10 +477,13 @@ def StagePlot(data):
         raise FileNotFoundError(f'{csv} não encontrado: a etapa model ainda não foi executada ou nenhum trial foi '
                                 f'concluído (todos podados: aumente n_trials ou use --prune 0).')
     first = str(pd.read_csv(csv, nrows=0).columns[0])
-    if first.startswith('SCORE_') != (args.mode == 'multi'):
-        raise ValueError(f'{csv} foi gerado com outro --mode (1ª coluna {first}): rode --stage table com o --mode desejado.')
-    params, w = BestParamsW(csv, w=W)
-    print(f'Simulação final | params = {params} | w = {w} | rho = {args.rho} | intr_state = {args.intr_state} | state = {args.state}')
+    if first != ObjName():
+        raise ValueError(f'{csv} foi gerado com outro --mode/--agg (1ª coluna {first}, esperado {ObjName()}): '
+                         f'rode --stage table com o --mode e o --agg desejados.')
+    params, w, cl = BestParamsCL(csv, w=W, cl_every=args.cl_every)
+    cl = cl or CLKW                          # tabela sem as colunas cl_H/cl_eta: malha fechada desta execução
+    print(f'Simulação final | params = {params} | w = {w} | malha fechada = {cl} | rho = {args.rho} | '
+          f'intr_state = {args.intr_state} | state = {args.state}')
     os.makedirs(IMAGES, exist_ok=True)
     if args.mode == 'multi': PlotPareto(data, tag)
 
@@ -445,20 +495,21 @@ def StagePlot(data):
               f'gráfico em {out}')
 
     SimSeq(params, data, state=args.state, mode_rul='interval', rho=args.rho, intr_state=args.intr_state,
-           eol=EOL, w=w, feedback=FEEDBACK, wtaG=WTAG, wtaP=WTAP, on_end=on_end)
+           eol=EOL, w=w, feedback=FEEDBACK, wtaG=WTAG, wtaP=WTAP, on_end=on_end, cl_kw=cl)
 
 
 def TopParams(csv, k):
     '''Os k melhores conjuntos de parâmetros distintos do Optimization.csv, em ordem crescente da 1ª coluna (erro de
-    otimização: WAPE_<agg> ou SCORE_<agg>). Retorna [(posição, erro, params, w)], params no formato de SimSeq
-    [m, nI, nR, nO, mO, N1, N2, N3, τ, act] (mesma leitura de BestParamsW).'''
+    otimização: WAPE_<agg> ou SCORE_<agg>). Retorna [(posição, erro, params, w, cl_kw)], params no formato de SimSeq
+    [m, nI, nR, nO, mO, N1, N2, N3, τ, act] (mesma leitura de BestParamsCL) e cl_kw da malha fechada da linha.'''
     df = pd.read_csv(csv)
-    prm = list(df.columns[1:11]) + (['w'] if 'w' in df.columns else [])
+    prm = list(df.columns[1:11]) + [c for c in ('w', 'cl_H', 'cl_eta') if c in df.columns]
     df = df.sort_values(df.columns[0], ascending=True).drop_duplicates(subset=prm).head(k)
     out = []
     for r, (_, row) in enumerate(df.iterrows()):
         w = int(row['w']) if 'w' in df.columns else W
-        out.append((r + 1, float(row.iloc[0]), _Parse10(row.iloc[1:11].values, w), w))
+        out.append((r + 1, float(row.iloc[0]), _Parse10(row.iloc[1:11].values, w), w,
+                    _RowCL(row, args.cl_every) or CLKW))
     return out
 
 
@@ -488,8 +539,9 @@ def StageTest(data):
     if not os.path.exists(csv):
         raise FileNotFoundError(f'{csv} não encontrado: rode antes a etapa model (ou table) desta instância.')
     first = str(pd.read_csv(csv, nrows=0).columns[0])
-    if first.startswith('SCORE_') != (args.mode == 'multi'):
-        raise ValueError(f'{csv} foi gerado com outro --mode (1ª coluna {first}): use o --mode da otimização.')
+    if first != ObjName():
+        raise ValueError(f'{csv} foi gerado com outro --mode/--agg (1ª coluna {first}, esperado {ObjName()}): '
+                         f'use o --mode e o --agg da otimização.')
     test = LoadData(args.test_bearings)
     seq = (data if args.test_warm else []) + test
     role = {d[0]: 'otimização' for d in data}
@@ -500,7 +552,7 @@ def StageTest(data):
           f'sequência simulada: {" -> ".join(d[0] for d in seq)} ({"com" if args.test_warm else "sem"} os rolamentos '
           f'de otimização antes) | {len(tops)} conjunto(s) de parâmetros | {first} = erro de otimização')
     rows = []
-    for pos, err, params, w in tops:
+    for pos, err, params, w, cl in tops:
         chosen = pos == 1
 
         def on_end(t, name, i, chosen=chosen):   # gráficos apenas do modelo escolhido, nos rolamentos de teste
@@ -511,7 +563,8 @@ def StageTest(data):
 
         t0 = time.time()
         _, rr = SimSeq(params, seq, state=args.state, mode_rul='interval' if chosen else 'single', rho=args.rho,
-                       intr_state=args.intr_state, eol=EOL, w=w, feedback=FEEDBACK, wtaG=WTAG, wtaP=WTAP, on_end=on_end)
+                       intr_state=args.intr_state, eol=EOL, w=w, feedback=FEEDBACK, wtaG=WTAG, wtaP=WTAP, on_end=on_end,
+                       cl_kw=cl)
         for r, (nm, RS_b, HI_b) in zip(rr, seq):
             refR, refH = RefTest(nm, RS_b, HI_b, params, w)
             if not chosen: r.update(V_HI=np.nan, cov_HI=np.nan, sp_HI=np.nan)   # intervalos só no modelo escolhido
@@ -519,7 +572,8 @@ def StageTest(data):
                              WAPE_RUL=r['WAPE_RUL'], REF_RUL=refR, WAPE_HI=r['WAPE_HI'], REF_HI=refH,
                              V_HI=r['V_HI'], cov_HI=r['cov_HI'], sp_HI=r['sp_HI'], granulos=r['granulos'], passos=r['passos'],
                              m=params[0], nI=params[1], nR=str(params[2]), nO=params[3], mO=params[4], N1=params[5],
-                             N2=params[6], N3=params[7], TAU=params[8], activation=params[9], w=w))
+                             N2=params[6], N3=params[7], TAU=params[8], activation=params[9], w=w,
+                             cl_H=cl['cl_H'], cl_eta=cl['cl_eta']))
         te = [x for x in rows if x['posicao'] == pos and x['papel'] == 'teste']
         print(f'  #{pos} ({first} = {err:.4f}, {time.time() - t0:.0f} s) | teste: WAPE_RUL = '
               f'{np.mean([x["WAPE_RUL"] for x in te]):.4f} (ref {np.mean([x["REF_RUL"] for x in te]):.4f}) | WAPE_HI = '
@@ -546,14 +600,18 @@ def StageTest(data):
 
 if __name__ == '__main__':
     data = LoadData(args.bearings)
-    print(f'{FileName}: stage={args.stage} | mode={args.mode} | agg={args.agg} | rolamentos={" -> ".join(d[0] for d in data)}\n'
+    print(f'{FileName}: stage={args.stage} | mode={args.mode}'
+          + (f' (restrição: WAPE_HI final <= {args.hi_max})' if args.mode == 'rul' else '')
+          + f' | agg={args.agg} | rolamentos={" -> ".join(d[0] for d in data)}\n'
           f'  Optuna: sampler={args.sampler} | seed={args.seed} | prune={bool(args.prune)} | n_study={args.n_study} | '
           f'n_trials={args.n_trials} | patience={args.patience} | timeout={args.timeout} | reset={bool(args.reset)} | '
           f'warm={bool(args.warm)} | n_best={args.n_best} | par={args.par} | workers={args.workers}\n'
           f'  Modelo: state={args.state} | feedback={FEEDBACK} | wtaG={WTAG} | wtaP={WTAP} | eol={EOL} | '
           f'mS={args.mS} | nLS={args.nLS} | nRS={args.nRS} | nIS={args.nIS} | nOS={args.nOS} | mOS={args.mOS} | '
           f'N1S={args.N1S} | N2S={args.N2S} | N3S={args.N3S} | tauS={args.tauS} | actS={args.actS} | '
-          f'wS={args.wS if args.wS is not None else f"fixo (w = {W})"} | rho={args.rho} | intr_state={args.intr_state}')
+          f'wS={args.wS if args.wS is not None else f"fixo (w = {W})"} | rho={args.rho} | intr_state={args.intr_state}\n'
+          f'  Malha fechada: clHS={args.clHS if args.clHS is not None else f"fixo (cl_H = {args.cl_H})"} | '
+          f'clEtaS={args.clEtaS if args.clEtaS is not None else f"fixo (cl_eta = {args.cl_eta})"} | cl_every={args.cl_every}')
     if args.done: Worker(data)              # janela aberta por StageModelPar
     if args.stage in ('all', 'model'): StageModelPar(data) if args.par else StageModel(data)
     if args.stage == 'table': StageTable(data)
