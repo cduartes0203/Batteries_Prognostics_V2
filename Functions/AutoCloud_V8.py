@@ -1,7 +1,7 @@
 import numpy as np
 import math
-from Testing.eRNN_R7 import *
-from Functions.DataCloud_V7 import *
+from Testing.eRNN_R8 import *      # versão única do eRNN (R4+R5+R6+R7); idêntica ao eRNN_R7 bit a bit
+from Functions.DataCloud_V8 import *  # DataCloud sobre o eRNN_R8 (cópia literal do DataCloud_V7)
 from Functions.RLS import *
 import copy
 

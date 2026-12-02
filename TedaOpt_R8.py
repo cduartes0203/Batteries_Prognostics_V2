@@ -305,6 +305,7 @@ def StageModel(data, reset=None):
                 OptReset=bool(args.reset) if reset is None else reset, OptWarm=bool(args.warm), n_best=args.n_best,
                 folder=FOLDER, write_table=bool(args.table), worker=args.worker, n_workers=args.n_workers,
                 mode=args.mode, cl_kw=CLKW, clHS=args.clHS, clEtaS=args.clEtaS, obj_b=OBJB)
+    if args.table: FlatCsv(data)      # cópia em Optimization\<instancia>_<rolamentos>.csv
 
 
 def ResetStudies(data):
@@ -429,10 +430,32 @@ def Worker(data):
     sys.exit(rc)
 
 
+
+def FlatCsv(data):
+    """
+    Copia o mono/Optimization.csv para Optimization/<instancia>_<rolamentos>.csv (acesso direto, sem entrar na
+    pasta da instância). O arquivo canônico NÃO muda de lugar: continua em
+    Optimization/<tag>/mono/Optimization.csv, ao lado do optuna.db, e é dele que o notebook lê a configuração
+    (ConfigFromPath usa o nome da pasta: state, feedback, wtaG, wtaP, rolamentos).
+    Atenção: o nome da cópia tem apenas instância e rolamentos; duas execuções da MESMA instância com
+    configurações diferentes (feedback, wtaG/wtaP, state) sobrescrevem a mesma cópia. Para nomes únicos, troque
+    args.instancia + rolamentos por Tag(data) na linha do dst.
+    """
+    src = os.path.join(FOLDER, Tag(data), 'mono', 'Optimization.csv')
+    if not os.path.exists(src):
+        print(f'  cópia direta não gerada: {src} não encontrado.')
+        return None
+    dst = os.path.join(FOLDER, f'{args.instancia}_{"-".join(d[0] for d in data)}.csv')
+    shutil.copyfile(src, dst)
+    print(f'  cópia direta: {dst}')
+    return dst
+
+
 def StageTable(data):
     db = os.path.abspath(os.path.join(FOLDER, Tag(data), 'optuna.db'))
     if not os.path.exists(db): raise FileNotFoundError(f'{db} não encontrado: a etapa model ainda não foi executada.')
     SeqTable(db, [d[0] for d in data], agg=args.agg, n_best=args.n_best, w=W, mode=args.mode)
+    FlatCsv(data)
 
 
 def PlotPareto(data, tag):
