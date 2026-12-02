@@ -232,9 +232,16 @@ def OptimizeSeq(
         eol=0.3,w=1,wS=None,agg='mean',state='keep',
         OptReset=False,OptWarm=False,n_best=10,
         folder='Optimization',write_table=True,worker=0,n_workers=1,mode='single',cl_kw=None,
-        clHS=None,clEtaS=None,hi_max=0.1):
+        clHS=None,clEtaS=None,hi_max=0.1,obj_b=None):
 
     '''
+        obj_b: rolamentos considerados na minimização (nomes de data, ex.: ['B1_2'], ou índices, ex.: [1]); None = todos.
+              Todos os rolamentos de data continuam simulados em sequência (o modelo assimila os anteriores), mas só os
+              de obj_b entram no objetivo (agg, mode single/multi/rul), na restrição hi_max (mode='rul') e nas podas
+              (limiares dentro do rolamento e trial.report). WAPE_RUL/WAPE_HI de todos continuam gravados no banco
+              e no Optimization.csv. Ex.: data = [B1_1, B1_2] e obj_b = ['B1_2'] -> minimiza apenas o WAPE do B1_2,
+              depois de o modelo ter assimilado o B1_1. Fica registrado em cada estudo (user_attr 'obj_b'): retomar
+              um estudo com outro obj_b gera erro (use outra instância/FileName ou OptReset).
         mode: 'single' (padrão) -> um objetivo: agg, sobre os rolamentos, de WAPE_RUL*WAPE_HI de cada rolamento;
               'rul'             -> um objetivo: F_RUL = agg_b(WAPE_RUL_b) (só a RUL); restrição: trial podado se o
                                    WAPE_HI final de algum rolamento for > hi_max. Estudos rseq<agg>_;
@@ -289,6 +296,19 @@ def OptimizeSeq(
     if state not in ('keep', 'reset', 'fixed'): raise ValueError("state deve ser 'keep', 'reset' ou 'fixed'.")
     names_b = [str(d[0]) for d in data]
     if len(set(names_b)) != len(names_b): raise ValueError('Nomes de rolamentos repetidos em data.')
+    # rolamentos do objetivo (obj_b): índices em data
+    if obj_b is None: obj_idx = list(range(len(names_b)))
+    else:
+        obj_idx = []
+        for o in ([obj_b] if isinstance(obj_b, (str, int)) else list(obj_b)):
+            if isinstance(o, (int, np.integer)) and not isinstance(o, bool):
+                if not 0 <= o < len(names_b): raise ValueError(f'obj_b: índice {o} fora de data (0..{len(names_b) - 1}).')
+                obj_idx.append(int(o))
+            elif str(o) in names_b: obj_idx.append(names_b.index(str(o)))
+            else: raise ValueError(f'obj_b: rolamento {o!r} não está em data ({names_b}).')
+        obj_idx = sorted(set(obj_idx))
+        if not obj_idx: raise ValueError('obj_b vazio: informe pelo menos um rolamento (ou None = todos).')
+    obj_names = [names_b[b] for b in obj_idx]
     sigs = []
     for nm, RS_b, HI_b in data:
         s_ = np.asarray(HI_b, dtype=float)
@@ -390,7 +410,7 @@ def OptimizeSeq(
                 teda.RUL_Prediction(Y[j],mode='single',lim=L)   # WAPE_RUL do passo
                 teda.Adapt(Y[j],Z[j])                            # WAPE_HI do passo e treino das RNNs
                 if not np.isfinite(teda.hiP[-1]): raise TrialPruned()
-                if OptPrune and j >= 40 and j%8 == 0:
+                if OptPrune and b in obj_idx and j >= 40 and j%8 == 0:   # só rolamentos do objetivo (obj_b)
                     if teda.wape_RUL > 0.6 or teda.wape_HI > 0.3: raise TrialPruned()
             #if teda.wape_RUL > 0.25 or teda.wape_HI > 0.125: raise TrialPruned()
             wR, wH = float(teda.wape_RUL), float(teda.wape_HI)
@@ -400,6 +420,7 @@ def OptimizeSeq(
             #wR = (wR - 0)/(
             # 0.3 - 0)
             #wH = (wH - 0)/(0.2 - 0) 
+            if b not in obj_idx: continue            # rolamento fora de obj_b: simulado (assimilado), fora do objetivo
             errs.append(wR * wH)
             #errs.append(wR + wH)
             rs.append(wR); hs.append(wH)             # mode='multi': objetivos separados
@@ -415,7 +436,8 @@ def OptimizeSeq(
     for nL in range(nLS[0], nLS[1] + 1):
         nL_cur = nL
         base_name = f'{prefix}L{nL}-{nL}'
-        print(f'\n===== nº de camadas: {nL} ({n_study} sessão(ões) x {n_trials} trials) | {" -> ".join(names_b)} | {obj_name} =====')
+        print(f'\n===== nº de camadas: {nL} ({n_study} sessão(ões) x {n_trials} trials) | {" -> ".join(names_b)} | {obj_name}'
+              + (f' (objetivo: {", ".join(obj_names)})' if len(obj_idx) < len(names_b) else '') + ' =====')
         for i in range(n_study):
             study_name = f'{base_name}_s{i+1}'
             print(f'iteration: {i+1} | study: {study_name}')
@@ -432,6 +454,12 @@ def OptimizeSeq(
                 study = optuna.create_study(study_name=study_name,storage=storage,load_if_exists=True,direction='minimize',
                                             pruner=optuna.pruners.HyperbandPruner(),sampler=_Sampler(OptSampler,seed,n_workers))
             n_prev, done = len(study.trials), _Complete(study)
+            # obj_b do estudo: estudos antigos (sem o atributo) e com trials usaram todos os rolamentos
+            obj_prev = study.user_attrs.get('obj_b', names_b if n_prev else None)
+            if obj_prev is None: study.set_user_attr('obj_b', obj_names)
+            elif list(obj_prev) != obj_names:
+                raise ValueError(f'{study_name}: estudo criado com obj_b = {list(obj_prev)}, chamado com obj_b = {obj_names}. '
+                                 f'Use outra instância (FileName) ou OptReset=True.')
             seen_cur.clear(); seen_cur.update(_Seen(study))   # inclui as execuções anteriores (retomada)
 
             if OptWarm and worker == 0:

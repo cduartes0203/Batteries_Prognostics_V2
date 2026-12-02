@@ -146,6 +146,10 @@ g.add_argument("--agg", default="mean", choices=['mean', 'sum'],
                help="agregação sobre os rolamentos: média ou soma (padrão: mean)")
 g.add_argument("--bearings", nargs='+', default=['1_1', '1_2'], metavar='B',
                help="rolamentos em ordem, ex.: 1_1 1_2 (padrão: 1_1 1_2)")
+g.add_argument("--obj_b", nargs='+', default=['all'], metavar='B',
+               help="rolamentos (de --bearings) considerados na minimização, ex.: --bearings 1_1 1_2 --obj_b 1_2 "
+                    "(todos são simulados em sequência; só estes entram no objetivo, na restrição hi_max e nas "
+                    "podas); all = todos (padrão: all). Use outra --instancia ao mudar o obj_b")
 g.add_argument("--table", default=1, type=int, choices=[0, 1],
                help="etapa model: 1 = grava o Optimization.csv ao fim; 0 = não grava (execuções em paralelo) (padrão: 1)")
 g.add_argument("--test_bearings", nargs='+', default=['1_3', '1_4', '1_5'], metavar='B',
@@ -242,6 +246,13 @@ if args.n_trials < 1 or args.n_study < 1: parser.error('n_trials e n_study devem
 if args.n_best < 1: parser.error('n_best deve ser >= 1')
 if args.workers < 1: parser.error('workers deve ser >= 1')
 if args.rho < 0: parser.error('rho deve ser >= 0')
+# rolamentos do objetivo (OptimizeSeq(obj_b)): None = todos
+if [str(b).lower() for b in args.obj_b] == ['all']: OBJB = None
+else:
+    for b in args.obj_b:
+        if b not in args.bearings: parser.error(f'--obj_b {b} não está em --bearings {args.bearings}')
+    OBJB = [f'B{b}' for b in args.bearings if b in args.obj_b]   # na ordem de --bearings
+    if OBJB == [f'B{b}' for b in args.bearings]: OBJB = None       # todos = padrão (mesmos estudos)
 if args.clHS is not None: check('clHS', args.clHS, 0)
 if args.clEtaS is not None and not 0 < args.clEtaS[0] <= args.clEtaS[1]:
     parser.error(f'clEtaS: requer 0 < MIN <= MAX (recebido {args.clEtaS[0]} {args.clEtaS[1]})')
@@ -293,7 +304,7 @@ def StageModel(data, reset=None):
                 feedback=FEEDBACK, wtaG=WTAG, wtaP=WTAP, eol=EOL, w=W, wS=args.wS, agg=args.agg, state=args.state,
                 OptReset=bool(args.reset) if reset is None else reset, OptWarm=bool(args.warm), n_best=args.n_best,
                 folder=FOLDER, write_table=bool(args.table), worker=args.worker, n_workers=args.n_workers,
-                mode=args.mode, cl_kw=CLKW, clHS=args.clHS, clEtaS=args.clEtaS)
+                mode=args.mode, cl_kw=CLKW, clHS=args.clHS, clEtaS=args.clEtaS, obj_b=OBJB)
 
 
 def ResetStudies(data):
@@ -329,7 +340,7 @@ def WorkerArgv(nl, done, k, n_trials):
     a = args
     s = lambda v: [str(x) for x in v]
     return [sys.executable, '-X', 'utf8', os.path.abspath(__file__),
-            '--instancia', a.instancia, '--stage', 'model', '--mode', a.mode, '--agg', a.agg, '--bearings', *a.bearings, '--table', '0',
+            '--instancia', a.instancia, '--stage', 'model', '--mode', a.mode, '--agg', a.agg, '--bearings', *a.bearings, '--obj_b', *a.obj_b, '--table', '0',
             '--sampler', a.sampler, '--seed', str(a.seed), '--prune', str(a.prune), '--n_study', str(a.n_study),
             '--n_trials', str(n_trials), '--patience', str(a.patience), '--timeout', str(a.timeout),
             '--reset', '0', '--warm', str(a.warm), '--n_best', str(a.n_best), '--par', '0',
@@ -579,6 +590,9 @@ def StageTest(data):
 
 if __name__ == '__main__':
     data = LoadData(args.bearings)
+    if OBJB is not None:
+        print(f'Objetivo (--obj_b): apenas {", ".join(OBJB)} entra(m) na minimização; os demais rolamentos são '
+              f'simulados em sequência, mas ficam fora do objetivo.')
     print(f'{FileName}: stage={args.stage} | mode={args.mode} | agg={args.agg} | rolamentos={" -> ".join(d[0] for d in data)}\n'
           f'  Optuna: sampler={args.sampler} | seed={args.seed} | prune={bool(args.prune)} | n_study={args.n_study} | '
           f'n_trials={args.n_trials} | patience={args.patience} | timeout={args.timeout} | reset={bool(args.reset)} | '

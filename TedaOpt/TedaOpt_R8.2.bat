@@ -6,7 +6,7 @@ rem faixa com minimo = maximo fixa o valor (clHS = 0 0: sem malha fechada, igual
 rem Este .bat fica em TedaOpt\ e roda da raiz do projeto: cd /d "%~dp0.." entra na pasta acima,
 rem onde estao TedaOpt_R8.py, .venv\ e Dataset\ (todos os caminhos do script sao relativos a raiz).
 rem Duplo clique (sem argumentos): pede cada parametro (Enter = valor padrao entre colchetes) e confirma antes de iniciar.
-rem Ordem: instancia, modo, objetivo, rolamentos; parametros do Optuna; parametros do modelo TEDA-RNN.
+rem Ordem: instancia, modo, objetivo, rolamentos, rolamentos do objetivo (obj_b); parametros do Optuna; parametros do modelo TEDA-RNN.
 rem Os valores padrao (set abaixo) podem ser editados neste arquivo.
 rem Com argumentos (terminal): repassados ao script com --stage model, ex.:
 rem     TedaOpt\TedaOpt_R8.bat --bearings 1_1 1_2 --instancia teste1 --sampler tpe --n_trials 500 --nLS 1 3 --clHS 0 20
@@ -28,6 +28,7 @@ set "INST=S6tpe"
 set "MODE=multi"
 set "AGG=sum"
 set "BRG=1_1 1_2"
+set "OBJB=all"
 rem ---- Valores padrao: Optuna (OptimizeSeq)
 set "SAMP=tpe"
 set "SEED=2"
@@ -72,6 +73,7 @@ set /p "INST=Instancia (nome da pasta de resultados) [%INST%]: "
 set /p "MODE=mode: single (um objetivo, WAPE_RUL*WAPE_HI) ou multi (F_RUL e F_HI separados, frente de Pareto) [%MODE%]: "
 set /p "AGG=Agregacao sobre os rolamentos: mean (media) ou sum (soma) [%AGG%]: "
 set /p "BRG=Rolamentos, em ordem (ex.: 1_1 1_2) [%BRG%]: "
+set /p "OBJB=Rolamentos na minimizacao (ex.: 1_2; todos simulados, so estes no objetivo; all = todos) [%OBJB%]: "
 echo.
 echo ---- Optuna
 set /p "SAMP=OptSampler: random, tpe, gp, nsgaii, auto, none [%SAMP%]: "
@@ -114,6 +116,7 @@ echo.
 echo   ---- Execucao
 echo   instancia  = %INST%   (resultados em Optimization\TedaOpt_R8_%INST%_...)
 echo   etapa      = model (OptimizeSeq)   mode = %MODE%   agg = %AGG%   rolamentos = %BRG%
+echo   objetivo   = %OBJB%  (rolamentos considerados na minimizacao; all = todos)
 echo   ---- Optuna
 echo   OptSampler = %SAMP%   OptSeed = %SEED%   OptPrune = %PRUNE%
 echo   n_study    = %NST%   n_trials = %NTR%   patience = %PAT%   timeout = %TMO%
@@ -141,7 +144,7 @@ if /i not "%OK%"=="S" (
     goto fim
 )
 echo.
-".venv\Scripts\python.exe" -X utf8 TedaOpt_R8.py --instancia "%INST%" --stage model --mode %MODE% --agg %AGG% --bearings %BRG% --sampler %SAMP% --seed %SEED% --prune %PRUNE% --n_study %NST% --n_trials %NTR% --patience %PAT% --timeout %TMO% --reset %RESET% --warm %WARM% --n_best %NBEST% --par %PAR% --workers %WRK% --state %STATE% --feedback %FB% --wtaG %WTAG% --wtaP %WTAP% --eol %EOL% --mS %MS% --nLS %NLS% --nRS %NRS% --nIS %NIS% --nOS %NOS% --mOS %MOS% --N1S %N1S% --N2S %N2S% --N3S %N3S% --tauS %TAUS% --actS %ACTS% --wS %WS% --clHS %CLHS% --clEtaS %CLETAS% --cl_every %CLEVERY%
+".venv\Scripts\python.exe" -X utf8 TedaOpt_R8.py --instancia "%INST%" --stage model --mode %MODE% --agg %AGG% --bearings %BRG% --obj_b %OBJB% --sampler %SAMP% --seed %SEED% --prune %PRUNE% --n_study %NST% --n_trials %NTR% --patience %PAT% --timeout %TMO% --reset %RESET% --warm %WARM% --n_best %NBEST% --par %PAR% --workers %WRK% --state %STATE% --feedback %FB% --wtaG %WTAG% --wtaP %WTAP% --eol %EOL% --mS %MS% --nLS %NLS% --nRS %NRS% --nIS %NIS% --nOS %NOS% --mOS %MOS% --N1S %N1S% --N2S %N2S% --N3S %N3S% --tauS %TAUS% --actS %ACTS% --wS %WS% --clHS %CLHS% --clEtaS %CLETAS% --cl_every %CLEVERY%
 
 :fim
 echo.

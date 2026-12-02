@@ -937,7 +937,7 @@ def OptimizeRho(
 
     print('\nResumo das sessões do rho (banco: ' + db_path + ')')
     for name, n0, n1, best in summary:
-        print(f'  {name}: {n0} -> {n1} trials | melhor V {best:.4f}')
+        print(f'  {name}: {n0} -> {n1} trials , melhor V {best:.4f}')
     return RhoTable(db_path, names_b, params, w, Vtarget=Vtarget, agg=agg, rho_modes=_RHO_MODES, n_best=n_best,
                     state=state, eol=eol, feedback=feedback, wtaG=wtaG, wtaP=wtaP, fixed=fixed, cl_kw=cl_kw,
                     model_kw=model_kw)
