@@ -13,6 +13,19 @@ def _XID(cloud):
     if xid is None or len(xid) != len(cloud.x): return [cloud.ID] * len(cloud.x)
     return list(xid)
 
+
+def _EarlyColor(c1, c2):
+    """
+    Cor do grânulo mais antigo entre c1 e c2: o de menor ID de origem (min de track; grânulos de versões
+    anteriores, sem track ou sem color, devolvem None e a cor do grânulo fundido fica a do próprio ID).
+    """
+    def origem(c):
+        ids = [int(t) for t in getattr(c, 'track', None) or [c.ID] if not isinstance(t, str)]
+        return min(ids) if ids else float('inf')
+    src = c1 if origem(c1) <= origem(c2) else c2
+    return getattr(src, 'color', None)
+
+
 def RefEoL(sig, eol, kX, strict=False):
     '''
     Referência da RUL real baseada no limiar de EoL (eq. 12): RUL_real(k) = iEoL - k,
@@ -130,7 +143,7 @@ class AutoCloud:
 			  rho_kappa=0.05,rho_alpha=0.1,
 			  cl_H=0,cl_eta=1.0,cl_every=1,
 			  causal=False,hi_gran=0.0,wtaP_train=True,
-			  rho_protocol=3
+			  rho_protocol=3,wb_store=False
 			  ):
 
 		# V7: treino causal (máscara do erro), HI na granulação e desacoplamento do wtaP do treino
@@ -181,6 +194,10 @@ class AutoCloud:
 		else:
 			self.rho_eval = None
 		self._wb = None                                     # (L(ε), U(ε), L(rho), U(rho)) do passo, de WeightGranule
+		# wb_store (protocolos 1/2): grava L(ε) e U(ε) de cada passo em wbL_hist/wbU_hist (listas, locais ao
+		# rolamento; linha NaN sem limites) para a repetição da atualização do rho (TedaOptimize_V8.RhoReplayW)
+		self.wb_store = bool(wb_store)
+		self.wbL_hist, self.wbU_hist = [], []
 		self._S_w, self._S_cov, self._S_sp = 0.0, 0.0, 0.0  # 'grid': somas (com esquecimento) de pesos, cov e sp
 		self.V_grid = None                                  # 'grid': V de cada candidato no último passo
 		self._rho_m = 0.0                                   # 'grad': gradiente médio
@@ -398,8 +415,13 @@ class AutoCloud:
 		'''
 		if self._wb is None or not np.isfinite(h):
 			self.rho_s_hist = np.append(self.rho_s_hist, np.nan)
+			if self.wb_store:
+				self.wbL_hist.append(np.full(len(self.rho_eval), np.nan)); self.wbU_hist.append(np.full(len(self.rho_eval), np.nan))
+			self._wb = None
 			return
 		L, U, Lr, Ur = self._wb
+		if self.wb_store:
+			self.wbL_hist.append(L.copy()); self.wbU_hist.append(U.copy())
 		self._wb = None
 		E = self.rho_eval
 		cov = ((L <= h) & (h <= U)).astype(float)
@@ -859,6 +881,9 @@ class AutoCloud:
 						newCloud.track.append(id)
 					for id in trackJ:
 						newCloud.track.append(id)
+					# Cor: mantém a do grânulo mais antigo (menor ID de origem) em vez da cor do novo ID
+					_col = _EarlyColor(self.c[i], self.c[j])
+					if _col is not None: newCloud.color = _col
 						
 					newCloud.UpdateDataCloud(n,mean,meant,variance,tipicality,self.k,X)
 
@@ -1101,6 +1126,7 @@ class AutoCloud:
 		self.eR = np.array([])
 		self.rho_hist = np.array([])         # rho e escore de cada passo do rolamento atual (o rho e o estado da
 		self.rho_s_hist = np.array([])       # atualização online continuam do rolamento anterior)
+		self.wbL_hist, self.wbU_hist = [], []   # limites L(ε)/U(ε) gravados (wb_store), locais ao rolamento
 		self.transfer = True
 
 		for c in self.c:

@@ -33,7 +33,8 @@ Mudanças em relação à V7:
     - rho_protocol (AutoCloud_V8) pode ser passado em rho_kw (ou em model_kw) de SimSeq, OptimizeSeq e OptimizeRho:
       3 (padrão, granularidade na saída, eq. 10) reproduz o V7; 1 ou 2 aplicam o grânulo aos pesos (eq. 4 ou 5).
       O protocolo não altera as predições pontuais, logo OptimizeSeq (WAPE_RUL/WAPE_HI) é o mesmo para qualquer
-      protocolo. OptimizeRho/RhoReplay reproduzem apenas o protocolo 3 (a repetição usa o erro estimado do RLS).
+      protocolo. OptimizeRho(rho_protocol=...) otimiza o rho de qualquer protocolo: 3 com RhoReplay (erro estimado
+      do RLS); 1 e 2 com RhoReplayW (limites L(ε)/U(ε) do HI gravados na grade de ε em uma simulação única).
 
 Mudanças da V7 em relação à V6:
     - usa AutoCloud_V7; model_kw = dict(causal, hi_gran, wtaP_train) em OptimizeSeq, SimSeq e OptimizeRho, repassado
@@ -102,7 +103,7 @@ from Functions.Utils import PrepareData, ParseParams
 from Functions.Utils_OPT_R2 import EarlyStoppingCallback, SelSampler, ProcessStart, ParetoFront
 
 __all__ = ['OptimizeSeq', 'SeqTable', 'ParetoTable', 'BestParams', 'BestParamsW', 'BestParamsCL', 'RowParams',
-           'ConfigFromPath', 'SimSeq', 'OptimizeRho', 'RhoTable', 'BestRho', 'RhoReplay']
+           'ConfigFromPath', 'SimSeq', 'OptimizeRho', 'RhoTable', 'BestRho', 'RhoReplay', 'RhoReplayW']
 
 
 def _WRange(w, wS):
@@ -805,6 +806,70 @@ def RhoReplay(base, rho, rho_kw):
     return out
 
 
+def _RhoBaseW(params, data, w, state, eol, feedback, wtaG, wtaP, cl_kw, model_kw, protocol, fixed):
+    # Protocolos 1/2: simulação única do modelo (predições pontuais) gravando, a cada passo, os limites L(ε) e U(ε)
+    # do HI um passo à frente na grade E = geomspace(rho_min, rho_max, rho_n) (AutoCloud_V8.WeightGranule, pesos do
+    # passo k). Os limites não dependem do rho (o rho não altera predições nem treino).
+    base = []
+    def on_end(t, nm, i):
+        L, U = np.array(t.wbL_hist, float), np.array(t.wbU_hist, float)
+        n = min(len(t.hiR), len(L))
+        base.append(dict(nome=nm, hiP=t.hiP[:n].copy(), hiR=t.hiR[:n].copy(), L=L[:n], U=U[:n], E=t.rho_eval.copy()))
+    rk = dict(rho_mode='static', rho_protocol=int(protocol), wb_store=True, **fixed)
+    SimSeq(params, data, state=state, mode_rul='single', rho=fixed['rho_min'], eol=eol, w=w, feedback=feedback,
+           wtaG=wtaG, wtaP=wtaP, store=False, on_end=on_end, rho_kw=rk, cl_kw=cl_kw, model_kw=model_kw)
+    return base
+
+
+def _BoundsAt(L, U, hP, E, rho):
+    # Limites do HI no rho a partir da grade E (interpolação linear em log ε entre os pontos da grade; abaixo de E[0],
+    # linear entre ε = 0, onde o intervalo é degenerado em hP, e E[0]). Exato nos pontos da grade.
+    if rho >= E[-1]: return float(L[-1]), float(U[-1])
+    if rho <= E[0]:
+        f = rho / E[0]
+        return float(hP + f * (L[0] - hP)), float(hP + f * (U[0] - hP))
+    lE = np.log(E)
+    return float(np.interp(np.log(rho), lE, L)), float(np.interp(np.log(rho), lE, U))
+
+
+def RhoReplayW(base, rho, rho_kw, protocol):
+    '''
+    Protocolos 1/2: repete a atualização online do rho (= ε dos pesos; AutoCloud_V8.UpdateRhoW, mesma ordem de
+    UpdateRLS) sobre os limites L(ε)/U(ε) gravados por _RhoBaseW, sem simular o modelo. Intervalo do HI de cada passo:
+    limites no rho do passo (_BoundsAt: exatos na grade, interpolados entre os pontos). rho_kw deve ter os mesmos
+    rho_min, rho_max e rho_n da simulação gravada (mesma grade). O rho e o estado da atualização continuam de um
+    rolamento para o seguinte. Retorna, por rolamento: rho_hist, hiL, hiU, cov, sp, V (média(cov)*média(sp)), V_step.
+    '''
+    ac = AutoCloud(m=1.0, rho=rho, rho_protocol=int(protocol), **rho_kw)     # só o estado do rho é usado
+    out = []
+    for b in base:
+        E = b['E']
+        if len(E) != len(ac.rho_eval) or not np.allclose(E, ac.rho_eval):
+            raise ValueError('RhoReplayW: rho_min/rho_max/rho_n diferentes dos da simulação gravada.')
+        n = len(b['hiR'])
+        rh, hiL, hiU = np.empty(n), np.full(n, np.nan), np.full(n, np.nan)
+        for k in range(n):
+            rh[k] = ac.rho
+            L, U = b['L'][k], b['U'][k]
+            if np.all(np.isfinite(L)):
+                hiL[k], hiU[k] = _BoundsAt(L, U, b['hiP'][k], E, ac.rho)
+                ac._wb = (L, U, hiL[k], hiU[k])
+            else:
+                ac._wb = None
+            ac.UpdateRhoW(b['hiR'][k])
+        ok = np.isfinite(hiL)
+        cov = ((b['hiR'][ok] >= hiL[ok]) & (b['hiR'][ok] <= hiU[ok])).astype(float)
+        sp = np.maximum(0.0, 1.0 - (hiU[ok] - hiL[ok]) / ac.sp_range)
+        out.append(dict(nome=b['nome'], rho_hist=rh, hiL=hiL, hiU=hiU, cov=float(cov.mean()), sp=float(sp.mean()),
+                        V=float(cov.mean() * sp.mean()), V_step=float((cov * sp).mean())))
+    return out
+
+
+def _RhoTag(Vtarget, protocol):
+    # Alvo nos nomes dos estudos e do csv: protocolo 3 mantém os nomes anteriores (rho_HI_..., Optimization.csv)
+    return Vtarget if int(protocol) == 3 else f'{Vtarget}P{int(protocol)}'
+
+
 def _RulQuality(t):
     # Qualidade do intervalo da RUL de um rolamento (oráculo: usa a RUL real): cobertura, especificidade com
     # Range = amplitude da RUL real do rolamento, V = média(cov)*média(sp)
@@ -821,9 +886,9 @@ def OptimizeRho(
         Vtarget='HI', rho_modes=('grid',), agg='mean',
         state='keep', eol=0.3, feedback='symmetric', wtaG=False, wtaP=False, intr_state='carry',
         rhoS=None, lamS=None, etaS=None, TS=None, betaS=None, kappaS=None, alphaS=None,
-        rho_min=1e-3, rho_max=10.0, rho_n=50, sp_range=1.0,
+        rho_min=None, rho_max=None, rho_n=50, sp_range=1.0,
         OptSampler='tpe', OptSeed=1, n_study=1, n_trials=500, patience=200, timeout=3600,
-        OptReset=False, n_best=10, cl_kw=None, model_kw=None):
+        OptReset=False, n_best=10, cl_kw=None, model_kw=None, rho_protocol=3):
     '''
     Otimiza os parâmetros do rho (AutoCloud_V5) com o modelo FIXO, encontrado antes por OptimizeSeq.
     Maximiza V = média(cov)*média(sp) do intervalo (Princípio da Granularidade Justificável), agregado sobre os
@@ -848,6 +913,18 @@ def OptimizeRho(
             etaS, TS, betaS: 'grad', rho_eta (log, [1e-3, 1]), rho_T (log, [0.05, 2]), rho_beta ([0, 0.95])
             kappaS, alphaS : 'conformal', rho_kappa (log, [1e-3, 0.5]), rho_alpha ([0.01, 0.5])
         Fixos: rho_min, rho_max (limites do rho nos modos dinâmicos), rho_n (grade de 'grid'), sp_range.
+        Padrões: protocolo 3 -> rho_min = 1e-3, rho_max = 10; protocolos 1/2 -> rho_min = 1e-5, rho_max = 1.
+    rho_protocol: protocolo de granularidade do rho (AutoCloud_V8):
+        3 (padrão): grânulo na saída, [x_pred -/+ rho*e]; Vtarget='HI' repete UpdateRho (RhoReplay). Como antes.
+        1, 2      : grânulo nos pesos (eq. 4 / eq. 5), rho = ε dos pesos (protocolo 1: rho_max <= 1).
+                    Vtarget='HI': UMA simulação grava os limites L(ε)/U(ε) do HI na grade
+                    geomspace(rho_min, rho_max, rho_n) e cada trial repete UpdateRhoW (RhoReplayW): o intervalo
+                    do rho do passo é exato nos pontos da grade e interpolado (log ε) entre eles. 'grid' usa
+                    só pontos da grade (exato); 'static', 'grad' e 'conformal' interpolam.
+                    Vtarget='RUL': cada trial simula a sequência com o protocolo (lento; oráculo).
+        Estudos rho_<Vtarget>P<p>_..., resultado rho/Optimization_P<p>.csv (RUL: Optimization_RULP<p>.csv);
+        o protocolo 3 mantém os nomes anteriores. rho_protocol também pode vir em model_kw (mesmo valor).
+        Use o resultado (BestRho) com o MESMO protocolo: o rho de um protocolo não tem sentido nos outros.
     Sessões: n_study sessões de n_trials trials por modo; patience (trials sem melhora), timeout (s), OptSampler, OptSeed,
         OptReset (apaga os estudos do rho deste modelo e alvo).
     Banco: <instância>/optuna.db (mesmo de OptimizeSeq), estudos rho_<Vtarget>_<agg>_<modo>_<pid>_s<i>, com pid = id do
@@ -859,6 +936,21 @@ def OptimizeRho(
     '''
     if not data: raise ValueError('Informe data com pelo menos um rolamento: [(nome, RS, HI), ...].')
     if Vtarget not in ('HI', 'RUL'): raise ValueError("Vtarget deve ser 'HI' ou 'RUL'.")
+    # protocolo: argumento ou model_kw (fora do model_kw daqui em diante: não entra no id do modelo nem é repassado)
+    model_kw = dict(model_kw or {})
+    if 'rho_protocol' in model_kw:
+        pk = int(model_kw.pop('rho_protocol'))
+        if rho_protocol != 3 and pk != int(rho_protocol):
+            raise ValueError(f'rho_protocol={rho_protocol} diferente do model_kw (rho_protocol={pk}).')
+        rho_protocol = pk
+    model_kw = model_kw or None
+    rho_protocol = int(rho_protocol)
+    if rho_protocol not in (1, 2, 3): raise ValueError('rho_protocol deve ser 1, 2 ou 3.')
+    if rho_min is None: rho_min = 1e-3 if rho_protocol == 3 else 1e-5
+    if rho_max is None: rho_max = 10.0 if rho_protocol == 3 else 1.0
+    if rho_protocol == 1: rho_max = min(float(rho_max), 1.0)          # eq. 4: ε ∈ [0, 1]
+    if not 0 < rho_min < rho_max: raise ValueError(f'requer 0 < rho_min < rho_max (recebido {rho_min}, {rho_max}).')
+    vtag = _RhoTag(Vtarget, rho_protocol)
     if agg not in ('mean', 'sum'): raise ValueError("agg deve ser 'mean' ou 'sum'.")
     rho_modes = [rho_modes] if isinstance(rho_modes, str) else list(rho_modes)
     bad = [m_ for m_ in rho_modes if m_ not in _RHO_MODES]
@@ -880,16 +972,19 @@ def OptimizeRho(
     pid = _RhoPid(params, w, names_b, state, eol, feedback, wtaG, wtaP, cl_kw, model_kw)
     fixed = dict(rho_min=float(rho_min), rho_max=float(rho_max), rho_n=int(rho_n), sp_range=float(sp_range))
     Agg = (lambda v: float(np.mean(v))) if agg == 'mean' else (lambda v: float(np.sum(v)))
-    print(f'OptimizeRho | Vtarget={Vtarget} | modos={rho_modes} | modelo {pid}: params={params} w={w} | '
+    print(f'OptimizeRho | Vtarget={Vtarget} | rho_protocol={rho_protocol} | modos={rho_modes} | modelo {pid}: params={params} w={w} | '
           f'{" -> ".join(names_b)} | banco {db_path}')
     if Vtarget == 'RUL':
         print('  Aviso: Vtarget=RUL usa a RUL real (oráculo, apenas análise) e simula a sequência inteira a cada trial.')
         base = None
     else:
         t0 = time.time()
-        base = _RhoBase(params, data, w, state, eol, feedback, wtaG, wtaP, cl_kw, model_kw)
+        if rho_protocol == 3:
+            base = _RhoBase(params, data, w, state, eol, feedback, wtaG, wtaP, cl_kw, model_kw)
+        else:
+            base = _RhoBaseW(params, data, w, state, eol, feedback, wtaG, wtaP, cl_kw, model_kw, rho_protocol, fixed)
         print(f'  simulação do modelo (uma vez): {time.time() - t0:.1f} s | passos por rolamento: '
-              f'{[len(b["e"]) for b in base]}')
+              f'{[len(b["hiR"]) for b in base]}')
 
     def suggest(trial, mode):
         rho = trial.suggest_float('rho', rhoS[0], rhoS[1], log=True)
@@ -906,7 +1001,9 @@ def OptimizeRho(
         return rho, kw
 
     def evaluate(rho, kw):
-        if Vtarget == 'HI': return RhoReplay(base, rho, kw)
+        if Vtarget == 'HI':
+            return RhoReplay(base, rho, kw) if rho_protocol == 3 else RhoReplayW(base, rho, kw, rho_protocol)
+        if rho_protocol != 3: kw = dict(kw, rho_protocol=rho_protocol)
         res = []
         def on_end(t, nm, i): res.append(dict(nome=nm, **_RulQuality(t)))
         SimSeq(params, data, state=state, mode_rul='interval', rho=rho, intr_state=intr_state, eol=eol, w=w,
@@ -916,7 +1013,7 @@ def OptimizeRho(
 
     summary = []
     for mi, mode in enumerate(rho_modes):
-        base_name = f'rho_{Vtarget}_{agg}_{mode}_{pid}'
+        base_name = f'rho_{vtag}_{agg}_{mode}_{pid}'
         def objective(trial, mode=mode):
             rho, kw = suggest(trial, mode)
             res = evaluate(rho, kw)
@@ -926,7 +1023,8 @@ def OptimizeRho(
             V = Agg([r['V'] for r in res])
             trial.set_user_attr('V', V)
             return 1.0 - V if agg == 'mean' else -V
-        print(f'\n===== rho_mode: {mode} ({n_study} sessão(ões) x {n_trials} trials) | Vtarget={Vtarget} =====')
+        print(f'\n===== rho_mode: {mode} ({n_study} sessão(ões) x {n_trials} trials) | Vtarget={Vtarget} | '
+              f'rho_protocol={rho_protocol} =====')
         for i in range(n_study):
             study_name = f'{base_name}_s{i + 1}'
             if OptReset and study_name in optuna.get_all_study_names(storage):
@@ -955,44 +1053,51 @@ def OptimizeRho(
         print(f'  {name}: {n0} -> {n1} trials , melhor V {best:.4f}')
     return RhoTable(db_path, names_b, params, w, Vtarget=Vtarget, agg=agg, rho_modes=_RHO_MODES, n_best=n_best,
                     state=state, eol=eol, feedback=feedback, wtaG=wtaG, wtaP=wtaP, fixed=fixed, cl_kw=cl_kw,
-                    model_kw=model_kw)
+                    model_kw=model_kw, rho_protocol=rho_protocol)
 
 
 def RhoTable(db_path, names_b, params, w, Vtarget='HI', agg='mean', rho_modes=_RHO_MODES, n_best=10, out_path=None,
              state='keep', eol=0.3, feedback='symmetric', wtaG=False, wtaP=False, fixed=None, cl_kw=None,
-             model_kw=None):
+             model_kw=None, rho_protocol=3):
     '''
     Reconstrói <instância>/rho/Optimization.csv (Vtarget='HI'; 'RUL': rho/Optimization_RUL.csv) a partir do banco
     (estudos do rho do modelo params/w e do alvo Vtarget):
     n_best maiores V por modo. Colunas: V_<agg>, rho_mode, rho, rho_lam, rho_eta, rho_T, rho_beta, rho_kappa, rho_alpha
     (vazias quando o modo não as usa), rho_min, rho_max, rho_n, sp_range, por rolamento V_<b>, cov_<b>, sp_<b>,
-    rho_fim_<b> e, ao fim, Vtarget, os parâmetros do modelo (params) e w.
+    rho_fim_<b> e, ao fim, Vtarget, os parâmetros do modelo (params), w e rho_protocol.
+    rho_protocol 1/2: estudos rho_<Vtarget>P<p>_... e arquivo rho/Optimization_P<p>.csv (RUL: Optimization_RULP<p>.csv).
     '''
     storage = _Storage(db_path)
+    model_kw = {k: v for k, v in (model_kw or {}).items() if k != 'rho_protocol'} or None
     pid = _RhoPid(params, w, names_b, state, eol, feedback, wtaG, wtaP, cl_kw, model_kw)
-    fixed = fixed or dict(rho_min=1e-3, rho_max=10.0, rho_n=50, sp_range=1.0)
+    rho_protocol = int(rho_protocol)
+    if fixed is None:
+        fixed = dict(rho_min=1e-3, rho_max=10.0, rho_n=50, sp_range=1.0) if rho_protocol == 3 else \
+                dict(rho_min=1e-5, rho_max=1.0, rho_n=50, sp_range=1.0)
+    vtag = _RhoTag(Vtarget, rho_protocol)
     if out_path is None:
-        out_path = os.path.join(os.path.dirname(db_path), 'rho', 'Optimization.csv' if Vtarget == 'HI' else f'Optimization_{Vtarget}.csv')
+        out_path = os.path.join(os.path.dirname(db_path), 'rho', 'Optimization.csv' if vtag == 'HI' else f'Optimization_{vtag}.csv')
+        if vtag.startswith('HIP'): out_path = os.path.join(os.path.dirname(db_path), 'rho', f'Optimization_P{rho_protocol}.csv')
     os.makedirs(os.path.dirname(out_path), exist_ok=True)
     seg = [c for nm in names_b for c in (f'V_{nm}', f'cov_{nm}', f'sp_{nm}', f'rho_fim_{nm}')]
-    cols = [f'V_{agg}', 'rho_mode'] + _RHO_COLS + list(fixed) + seg + ['Vtarget', 'params', 'w']
+    cols = [f'V_{agg}', 'rho_mode'] + _RHO_COLS + list(fixed) + seg + ['Vtarget', 'params', 'w', 'rho_protocol']
     rows = []
     for mode in rho_modes:
-        prefix = f'rho_{Vtarget}_{agg}_{mode}_{pid}_s'
+        prefix = f'rho_{vtag}_{agg}_{mode}_{pid}_s'
         for name in optuna.get_all_study_names(storage):
             if not name.startswith(prefix): continue
             for t in _Complete(optuna.load_study(study_name=name, storage=storage)):
                 rows.append([t.user_attrs.get('V', np.nan), mode] + [t.params.get(c, np.nan) for c in _RHO_COLS]
                             + list(fixed.values()) + [t.user_attrs.get(c, np.nan) for c in seg]
-                            + [Vtarget, str(list(params)), int(w)])
+                            + [Vtarget, str(list(params)), int(w), rho_protocol])
     if not rows:
-        print('Nenhum trial do rho concluído: rho/Optimization.csv não foi gerado.')
+        print(f'Nenhum trial do rho concluído: {os.path.basename(out_path)} não foi gerado.')
         return pd.DataFrame(columns=cols)
     df = pd.DataFrame(rows, columns=cols).sort_values(f'V_{agg}', ascending=False)
     df = df.drop_duplicates(subset=['rho_mode'] + _RHO_COLS).groupby('rho_mode', group_keys=False).head(n_best)
     df = df.sort_values(f'V_{agg}', ascending=False).reset_index(drop=True)
     df.to_csv(out_path, index=False)
-    print(f'\nrho/Optimization.csv: {n_best} maiores V por modo ({out_path})')
+    print(f'\n{os.path.basename(out_path)} (rho_protocol={rho_protocol}): {n_best} maiores V por modo ({out_path})')
     for mode, g in df.groupby('rho_mode', sort=False):
         print(f'  {mode}: melhor V {g[f"V_{agg}"].max():.4f} | ' + ' | '.join(
             f'{c}={g.iloc[0][c]:.4g}' for c in ['rho'] + _RHO_PRM[mode]))
@@ -1003,6 +1108,8 @@ def BestRho(csv_path, mode=None):
     '''
     Melhor linha (maior V, 1ª coluna) do rho/Optimization.csv de OptimizeRho; mode = None (todos os modos) ou um modo.
     Retorna (rho, rho_kw), prontos para SimSeq(..., rho=rho, rho_kw=rho_kw) ou AutoCloud(..., rho=rho, **rho_kw).
+    rho_kw NÃO inclui rho_protocol (passe-o à parte); o protocolo da tabela é impresso e deve ser o mesmo da
+    simulação (rho/Optimization.csv: 3; rho/Optimization_P<p>.csv: p).
     '''
     df = pd.read_csv(csv_path)
     if mode is not None:
@@ -1012,4 +1119,6 @@ def BestRho(csv_path, mode=None):
     kw = dict(rho_mode=r['rho_mode'], rho_min=float(r['rho_min']), rho_max=float(r['rho_max']),
               rho_n=int(r['rho_n']), sp_range=float(r['sp_range']))
     kw.update({c: float(r[c]) for c in _RHO_PRM[r['rho_mode']]})
+    p = int(r['rho_protocol']) if 'rho_protocol' in r.index and pd.notna(r['rho_protocol']) else 3
+    print(f'BestRho: {os.path.basename(csv_path)} | rho_protocol={p} | rho={float(r["rho"]):.4g} | {kw}')
     return float(r['rho']), kw

@@ -3,13 +3,37 @@ import math
 from Testing.eRNN_R8 import *     # eRNN_R8: versão única (R4 + R5 + R6 + R7) em um só arquivo, sem herança;
                                   # idêntico bit a bit ao eRNN_R7 (Testing/eRNN_R8_check.py)
 
+
+# Paleta categórica por ID: 19 cores de contraste máximo de Kelly (1965), sem branco, preto e cinza, na ordem
+# original (cores consecutivas bem distintas: grânulos criados próximos no tempo, que costumam coexistir num
+# gráfico, ficam com cores diferentes); repete a cada 19 IDs. Mesma paleta usada antes no TedaGraphs.
+_ID_PALETTE = ('#FFB300', '#803E75', '#FF6800', '#A6BDD7', '#C10020', '#CEA262', '#007D34', '#F6768E', '#00538A',
+               '#FF7A5C', '#53377A', '#FF8E00', '#B32851', '#F4C800', '#7F180D', '#93AA00', '#593315', '#F13A13',
+               '#232C16')
+
+
+def GranuleColor(ID):
+    """
+    Cor fixa de um grânulo a partir do seu ID, em RGBA (0-1): paleta de Kelly, repetida a cada 19 IDs.
+    ID 'GM' (modelo global) ou não numérico -> preto. Sem dependência de matplotlib (código do modelo).
+    """
+    try:
+        i = int(ID)
+    except (TypeError, ValueError):
+        return (0.0, 0.0, 0.0, 1.0)
+    h = _ID_PALETTE[(i - 1) % len(_ID_PALETTE)].lstrip('#')
+    return tuple(int(h[k:k + 2], 16) / 255 for k in (0, 2, 4)) + (1.0,)
+
+
 class DataCloud:
 	N=0
-	def __init__(self,x,h,ID,rho,m,nI=1,nR=1,nO=1,ηS=[1,1,1],tau=1,sd=42,mode=None,act = 'tanh',feedback='symmetric',nPast=0):
+	def __init__(self,x,h,ID,rho,m,nI=1,nR=1,nO=1,ηS=[1,1,1],tau=1,sd=42,mode=None,act = 'tanh',feedback='symmetric',nPast=0,color=None):
 		# nO: comprimento da saída Z_k (nPast passados + futuros); h_{k+1} = saída[nPast].
 		# mode: argumento legado (None = não usado), mantido só para versões antigas do AutoCloud que o passam por posição.
 		self.ID = ID
 		self.track = [ID]
+		# Cor do grânulo (RGBA 0-1): fixa pelo ID, ou a informada (fusão: a do grânulo mais antigo, AutoCloud)
+		self.color = GranuleColor(ID) if color is None else tuple(color)
 		self.merged = False
 		self.merge = None
 		self.n = 1

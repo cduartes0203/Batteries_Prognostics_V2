@@ -1879,14 +1879,18 @@ def _GranuleColors(teda, fmt='rgba', gcolor='index'):
     '''Cores dos grânulos de teda.c, na mesma ordem.
     gcolor: 'index' -> mapa 'plasma' distribuído pelos grânulos do gráfico (esquema original: cores bem separadas,
                        mas a cor de um grânulo depende de quantos grânulos o gráfico tem);
-            'id'    -> cor fixa pelo ID do grânulo (paleta de Kelly, 19 cores): mesma cor em todos os gráficos.
+            'id'    -> cor do próprio grânulo (DataCloud_V8.color, atribuída na criação pelo ID e herdada do
+                       grânulo mais antigo nas fusões): mesma cor em todos os gráficos. Grânulos de versões
+                       anteriores (sem o atributo color) usam a paleta de Kelly pelo ID, como antes.
     fmt: 'rgba' (tuplas 0-1, matplotlib) ou 'css' ('rgb(r, g, b)', plotly). GM é sempre preto.'''
     n = len(teda.c)
     if gcolor == 'index':
         cmap = mpl.colormaps.get_cmap('plasma').resampled(max(n, 1))
         cols = [tuple(cmap(i)) for i in range(n)]
     elif gcolor == 'id':
-        cols = [tuple(_ID_PALETTE[(int(c.ID) - 1) % len(_ID_PALETTE)]) + (1.0,) if c.ID != 'GM' else None for c in teda.c]
+        cols = [tuple(getattr(c, 'color', None)) if getattr(c, 'color', None) is not None else
+                (tuple(_ID_PALETTE[(int(c.ID) - 1) % len(_ID_PALETTE)]) + (1.0,) if c.ID != 'GM' else None)
+                for c in teda.c]
     else:
         raise ValueError("gcolor deve ser 'index' ou 'id'.")
     cols = [(0.0, 0.0, 0.0, 1.0) if c.ID == 'GM' else tuple(col)[:3] + (1.0,) for c, col in zip(teda.c, cols)]
